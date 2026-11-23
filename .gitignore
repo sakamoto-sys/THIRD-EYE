@@ -22,3 +22,9 @@ node_modules/
 service-account.json
 id_rsa
 id_ed25519
+
+# Local automation runtime data
+/automation/*.json
+/automation/logs/
+/automation/results/
+/automation/state/
