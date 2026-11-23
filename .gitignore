@@ -1,0 +1,24 @@
+# Google Apps Script connection
+.clasp.json
+.clasprc.json
+
+# Credentials and secrets
+.env
+.env.*
+*.pem
+*.key
+*credentials*.json
+*token*.json
+
+# Local system files
+.DS_Store
+node_modules/
+
+# Project-specific sensitive files
+/コード.js
+
+# Additional credential protection
+.npmrc
+service-account.json
+id_rsa
+id_ed25519
