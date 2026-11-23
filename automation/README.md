@@ -1,4 +1,23 @@
-# THIRD EYE Worker v0.1
+# THIRD EYE Worker
+
+## v0.3 OPEN Issue の定期検知
+
+Python 3.11 以降（macOS/Linux）と、認証済みの `gh` CLI を使用します。リポジトリのルートで次のコマンドを実行すると、`sakamoto-sys/THIRD-EYE` の OPEN Issue を1回取得して終了します。5分間隔で呼び出せる非対話コマンドです。
+
+```sh
+python3 -B automation/issue_detector.py
+```
+
+`gh issue list` の内部ページングで番号・タイトル・更新日時を最大1,000件取得します。上限に達すると一覧が完全か判断できないため、失敗として扱います。
+
+- 標準出力の JSON に `new`（前回の OPEN 一覧にない番号）、`updated`（タイトルまたは更新日時が変わった番号）、`unchanged`（変更なしの番号）を出力します。
+- 初回はすべての OPEN Issue が `new` になります。一覧から消えた Issue は状態から外れ、その後に再取得された場合は `new` になります。
+- 比較用の状態は `automation/state/open-issues.json` に保存します。取得失敗、不正な応答、取得上限への到達時は既存状態を保持し、終了コード1を返します。
+- 取得から状態保存までをファイルロックで保護します。同じ作業コピーで実行が重なった場合、後続はスキップを表示し、終了コード0を返します。
+- 検知結果と失敗理由は `automation/logs/issue-detector.jsonl` に記録します。検知結果は状態の置き換え前に `observed` として記録し、保存に失敗した場合は `failed` を追記します。
+- タイトルは比較用の JSON データとして保存します。端末とログに出力する検知結果には Issue 番号だけを含めます。本文は取得対象外です。
+
+## v0.2 Issue 分析と報告
 
 `sakamoto-sys/THIRD-EYE` の OPEN Issue を取得し、STEP27に関する読み取り専用の分析をCodexに依頼します。Python 3.11以降と、認証済みの `gh` CLI および `codex` CLI が必要です。追加のPythonパッケージは不要です。
 
@@ -17,7 +36,7 @@ Issue本文はJSONデータとして標準入力から渡します。Codexは一
 
 成功時は `automation/results/` に分析結果を保存し、端末にIssue番号と結果ファイルのパスを表示します。承認後の各実行の状態は `automation/logs/` のJSON Linesファイルに記録します。失敗または承認拒否の場合は端末にIssue番号と理由を表示して終了コード1を返します。
 
-## 保存済みの分析結果をIssueに報告する
+### 保存済みの分析結果をIssueに報告する
 
 ```sh
 python3 -B automation/worker.py 27 --report
@@ -31,7 +50,7 @@ python3 -B automation/worker.py 27 --report
 
 ## 単体テスト
 
-単体テストはGitHubとCodexのCLI呼び出しをモックします。
+単体テストはGitHubとCodexのCLI呼び出しをモックします。v0.3 のテストでは、初回と次回の判定、複数ページ相当の件数、取得・保存失敗時の状態保持、同時起動を検証します。
 
 ```sh
 python3 -B -m unittest discover -s automation -v
