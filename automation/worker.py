@@ -2,13 +2,16 @@
 """Run an approved, read-only STEP27 issue analysis."""
 import argparse
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import unicodedata
 from uuid import uuid4
 
 
@@ -34,6 +37,25 @@ call tools, access the filesystem or network, or write to any external service.
 Use only the supplied snapshots. In plain text, report findings with relevant
 filenames and functions, and state what cannot be determined from the snapshots.
 """
+SENSITIVE_PATTERNS = (
+    ("credential",
+     r"-----BEGIN [A-Z ]*PRIVATE KEY-----|https?://[^/\s]+:[^/\s]+@"
+     r"|\bBearer\s+[\w./+=-]{6,}"
+     r"|\b(?:gh[pousr]_\w+|github_pat_\w+|sk-[\w-]{8,}|AIza[\w-]{20,}"
+     r"|(?:AKIA|ASIA)[A-Z0-9]{16}|xox[baprs]-[\w-]+|eyJ[\w-]+\.eyJ[\w-]+\.[\w-]+)\b"),
+    ("credential field",
+     r"(?:api[ _-]?key|access[ _-]?key|token|secret|password|APIキー|トークン|パスワード)"
+     r"""['"`]*\s*[:=]\s*\S"""),
+    ("personal information",
+     r"[\w.%+-]+@[\w.-]+\.[a-z]{2,}|(?<!\w)(?:\+?\d[ .()-]*){10,15}(?!\w)"
+     r"|(?:氏名|本名|住所|電話番号|メールアドレス|生年月日|個人番号"
+     r"|full[ _-]?name|home[ _-]?address|date[ _-]?of[ _-]?birth)"
+     r"""['"`]*\s*[:=]\s*\S"""),
+    ("spreadsheet identifier",
+     r"docs\.google\.com/(?:a/[^/]+/)?spreadsheets(?:/u/\d+)?/d/"
+     r"|(?:spreadsheet|sheet|スプレッドシート)[ _-]?id"
+     r"""['"`]*\s*[:=]\s*\S|openById\s*\(\s*['"]|(?<![\w-])[\w-]{30,}(?![\w-])"""),
+)
 
 
 class WorkerError(Exception):
@@ -77,18 +99,21 @@ def run_cli(command, cwd, timeout, *, prompt=None, env=None):
     return completed.stdout
 
 
-def fetch_issue(number, cwd):
-    env = {
+def github_env():
+    return {
         **os.environ,
         "GH_HOST": "github.com",
         "GH_PROMPT_DISABLED": "1",
         "GH_NO_UPDATE_NOTIFIER": "1",
         "GH_NO_EXTENSION_UPDATE_NOTIFIER": "1",
     }
+
+
+def fetch_issue(number, cwd):
     response = run_cli([
         "gh", "issue", "view", str(number), "--repo", REPOSITORY,
         "--json", "number,state,title,body",
-    ], cwd, 30, env=env)
+    ], cwd, 30, env=github_env())
     try:
         issue = json.loads(response)
     except (ValueError, RecursionError):
@@ -130,10 +155,103 @@ def write_output(path, content):
         stream.write(content)
 
 
+def read_result(number):
+    folder = ROOT / "automation" / "results"
+    if folder.is_symlink():
+        raise WorkerError("results directory is a symbolic link")
+    pattern = re.compile(rf"issue-{number}-\d{{8}}T\d{{6}}Z-[0-9a-f]{{32}}\.txt")
+    candidates = sorted(
+        path for path in folder.glob(f"issue-{number}-*.txt") if pattern.fullmatch(path.name)
+    )
+    if not candidates:
+        raise WorkerError("analysis result not found")
+    path = candidates[-1]
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise WorkerError("analysis result must be a regular file")
+        data = stream.read(65537)
+    if len(data) > 65536:
+        raise WorkerError("analysis result exceeds 65536 bytes")
+    body = data.decode("utf-8").replace("\r\n", "\n").strip("\n")
+    if not body.strip():
+        raise WorkerError("analysis result is empty")
+    if any(unicodedata.category(char).startswith("C") for char in body if char not in "\n\t"):
+        raise WorkerError("analysis result contains unsafe control characters")
+    normalized = unicodedata.normalize("NFKC", body)
+    for category, pattern in SENSITIVE_PATTERNS:
+        if re.search(pattern, normalized, re.IGNORECASE | re.ASCII):
+            raise WorkerError(f"publication blocked by screening ({category})")
+    return path, body
+
+
+def report_result(number):
+    label = f"{REPOSITORY} #{number}"
+    try:
+        path, body = read_result(number)
+        digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+        log = output_path("logs", f"report-issue-{number}-{digest}.jsonl")
+        if os.path.lexists(log):
+            raise WorkerError("this result already has a publication attempt")
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            raise WorkerError("terminal approval required")
+        print(f"{label} / {path.name}\n---\n{body}\n---", flush=True)
+        if input("この内容をGitHub Issueに投稿しますか？ [y/N] ").strip().lower() != "y":
+            raise WorkerError("publication denied")
+
+        def record(status, comment_url=None):
+            stream.write(json.dumps({
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "issue": number, "result": path.name, "sha256": digest,
+                "status": status, "comment_url": comment_url,
+            }) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+
+        with TemporaryDirectory(prefix="third-eye-report-") as cwd:
+            try:
+                fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                raise WorkerError("this result already has a publication attempt") from None
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                record("started")
+                # Persist the directory entry before making an external write.
+                folder_fd = os.open(log.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(folder_fd)
+                finally:
+                    os.close(folder_fd)
+                try:
+                    url = run_cli([
+                        "gh", "issue", "comment", str(number), "--repo", REPOSITORY,
+                        "--body-file", "-",
+                    ], cwd, 30, prompt=body, env=github_env()).strip()
+                    if not re.fullmatch(
+                        rf"https://github\.com/{re.escape(REPOSITORY)}/issues/{number}#issuecomment-[0-9]+", url
+                    ):
+                        raise WorkerError("gh returned an unexpected comment URL")
+                except (WorkerError, KeyboardInterrupt):
+                    record("unconfirmed")
+                    raise
+                record("posted", url)
+    except WorkerError as error:
+        print(f"{label}: {error}", file=sys.stderr)
+        return 1
+    except (OSError, UnicodeError, EOFError, KeyboardInterrupt):
+        print(f"{label}: reporting interrupted or local input/output failed", file=sys.stderr)
+        return 1
+    print(f"{label}: {url}")
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("issue", type=issue_number)
-    number = parser.parse_args(argv).issue
+    parser.add_argument("--report", action="store_true", help="preview and report the latest local result")
+    args = parser.parse_args(argv)
+    number = args.issue
+    if args.report:
+        return report_result(number)
     label = f"{REPOSITORY} #{number}"
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     run_id = f"issue-{number}-{stamp}-{uuid4().hex}"
