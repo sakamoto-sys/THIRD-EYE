@@ -8,7 +8,7 @@
     <array>
         <string>/opt/homebrew/bin/python3</string>
         <string>-B</string>
-        <string>/Users/shinichi/AI-Workspace/THIRD-EYE/development/automation/issue_detector.py</string>
+        <string>/Users/shinichi/AI-Workspace/THIRD-EYE/development/automation/issue_pipeline.py</string>
     </array>
     <key>WorkingDirectory</key>
     <string>/Users/shinichi/AI-Workspace/THIRD-EYE/development</string>
