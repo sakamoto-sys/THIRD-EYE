@@ -80,7 +80,7 @@ def log_event(path, **fields):
         stream.write(json.dumps({"at": datetime.now(timezone.utc).isoformat(), **fields}) + "\n")
 
 
-def detect(automation=AUTOMATION):
+def detect(automation=AUTOMATION, *, persist_candidates=None):
     state_dir = automation / "state"
     log_path = automation / "logs" / "issue-detector.jsonl"
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -110,6 +110,8 @@ def detect(automation=AUTOMATION):
                 for kind in ("new", "updated") for number in changes[kind]
             ]
             log_event(log_path, status="observed", candidates=candidates, **changes)
+            if persist_candidates is not None and candidates:
+                persist_candidates(candidates)
             write_state(state_path, current)
         except (OSError, WorkerError) as exc:
             reason = str(exc) if isinstance(exc, WorkerError) else "local file operation failed"

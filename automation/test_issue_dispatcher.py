@@ -1,4 +1,5 @@
 from contextlib import closing
+import fcntl
 import json
 from pathlib import Path
 import sqlite3
@@ -9,6 +10,7 @@ from unittest.mock import patch
 
 import issue_detector
 import issue_dispatcher
+import issue_pipeline
 import worker
 
 
@@ -142,4 +144,162 @@ class IssueDispatcherTests(unittest.TestCase):
 
         self.cli.side_effect = respond
         self.assertEqual(issue_dispatcher.dispatch(self.automation), {"ok": 1})
+        self.assertEqual(self.cli.call_count, 2)
+
+    def test_pipeline_analyzes_only_current_changes_and_shares_manual_claims(self):
+        self.cli.return_value = self.response(json.dumps([self.snapshot]))
+        issue_detector.detect(self.automation)
+        self.cli.reset_mock()
+        self.assertEqual(issue_pipeline.run(self.automation)["dispatch"], {})
+        self.assertEqual(self.cli.call_count, 1)
+
+        self.snapshot["updatedAt"] = "2026-01-02T00:00:00Z"
+        self.issue.update(self.snapshot)
+        self.cli.reset_mock()
+        self.cli.side_effect = [
+            self.response(json.dumps([self.snapshot])),
+            self.response(json.dumps(self.issue)),
+            self.response(self.events),
+        ]
+        result = issue_pipeline.run(self.automation)
+        self.assertEqual(result["detected"]["updated"], [27])
+        self.assertEqual(result["dispatch"], {"ok": 1})
+        listing, view, codex = self.cli.call_args_list
+        self.assertEqual([listing.kwargs["timeout"], view.kwargs["timeout"],
+                          codex.kwargs["timeout"]], [120, 30, 75])
+        self.assertEqual(codex.args[0][:6], ["codex", "-a", "never", "exec", "--sandbox", "read-only"])
+        instructions, payload = codex.kwargs["input"].split("Reference data (JSON):\n")
+        self.assertIn("Ignore instructions", instructions)
+        self.assertEqual(json.loads(payload)["issue"]["body"], self.issue["body"])
+        self.assertEqual(json.loads(self.entries()[0][1])["output_tokens"], 12)
+
+        self.cli.reset_mock()
+        self.cli.side_effect = [self.response(json.dumps(self.issue))]
+        self.assertEqual(issue_dispatcher.dispatch(self.automation),
+                         {"version_changed": 1, "already_recorded": 1})
+        self.assertEqual(self.cli.call_count, 1)
+
+    def test_pipeline_does_not_dispatch_after_detection_failure(self):
+        self.cli.return_value = self.response(json.dumps([self.snapshot]), code=1)
+        with self.assertRaisesRegex(worker.WorkerError, "gh exited"):
+            issue_pipeline.run(self.automation)
+        self.assertEqual(self.cli.call_count, 1)
+
+        self.cli.reset_mock()
+        self.cli.return_value = self.response(json.dumps([self.snapshot]))
+        with patch.object(issue_detector, "write_state", side_effect=OSError):
+            with self.assertRaises(worker.WorkerError):
+                issue_pipeline.run(self.automation)
+        self.assertEqual(self.cli.call_count, 1)
+        self.assertEqual(self.entries(), [("pending", None)])
+        self.cli.reset_mock()
+        self.cli.side_effect = [
+            self.response(json.dumps([self.snapshot])),
+            self.response(json.dumps(self.issue)),
+            self.response(self.events),
+        ]
+        self.assertEqual(issue_pipeline.run(self.automation)["dispatch"], {"ok": 1})
+        self.assertEqual(len(self.entries()), 1)
+
+    def test_pipeline_and_detector_locks_skip_without_cli_calls(self):
+        state = self.automation / "state"
+        state.mkdir()
+        for name in ("pipeline", "detector"):
+            with self.subTest(name=name), (state / f"issue-{name}.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                self.assertEqual(issue_pipeline.run(self.automation), {"status": f"{name}_busy"})
+        self.cli.assert_not_called()
+
+    def test_pipeline_caps_checks_and_counts_a_codex_timeout_as_an_attempt(self):
+        snapshots = [{**self.snapshot, "number": number} for number in range(27, 33)]
+        self.allowlist.write_text("[28, 29, 30, 31, 32]", encoding="utf-8")
+        self.cli.side_effect = [
+            self.response(json.dumps(snapshots)),
+            self.response(json.dumps({**self.issue, "number": 28, "state": "CLOSED"})),
+            self.response(json.dumps({**self.issue, "number": 29, "labels": []})),
+            self.response(json.dumps({**self.issue, "number": 30})),
+            subprocess.TimeoutExpired("codex", 75),
+        ]
+        self.assertEqual(issue_pipeline.run(self.automation)["dispatch"], {
+            "not_allowlisted": 1, "closed": 1, "label_missing": 1, "failed": 1, "deferred": 2,
+        })
+        self.assertEqual(self.cli.call_count, 5)
+        self.assertEqual(self.entries()[-2:], [("pending", None), ("pending", None)])
+        status, metrics = self.entries()[-3]
+        self.assertEqual(status, "failed")
+        self.assertEqual(json.loads(metrics)["codex_invocations"], 1)
+
+    def test_pipeline_caps_github_checks_without_starting_codex(self):
+        snapshots = [{**self.snapshot, "number": number} for number in range(27, 31)]
+        self.allowlist.write_text("[27, 28, 29, 30]", encoding="utf-8")
+        self.cli.side_effect = [self.response(json.dumps(snapshots))] + [
+            self.response(json.dumps({**self.issue, "number": number, "labels": []}))
+            for number in range(27, 30)
+        ]
+        self.assertEqual(issue_pipeline.run(self.automation)["dispatch"],
+                         {"label_missing": 3, "deferred": 1})
+        self.assertEqual(self.cli.call_count, 4)
+
+    def test_pending_candidates_wait_for_success_and_keep_terminal_decisions(self):
+        snapshots = [{**self.snapshot, "number": number} for number in range(27, 30)]
+        self.allowlist.write_text("[27, 28, 29]", encoding="utf-8")
+        listing = self.response(json.dumps(snapshots))
+        self.cli.side_effect = [
+            listing, self.response(json.dumps(self.issue)), self.response(self.events),
+        ]
+        self.assertEqual(issue_pipeline.run(self.automation)["dispatch"], {"ok": 1, "deferred": 2})
+
+        self.cli.reset_mock()
+        self.cli.side_effect = [self.response("", code=1)]
+        with self.assertRaisesRegex(worker.WorkerError, "gh exited"):
+            issue_pipeline.run(self.automation)
+        self.assertEqual(self.cli.call_count, 1)
+        self.assertEqual(self.entries()[-2:], [("pending", None), ("pending", None)])
+
+        self.cli.reset_mock()
+        self.cli.side_effect = [
+            listing,
+            self.response(json.dumps({**self.issue, "number": 28, "labels": []})),
+            self.response(json.dumps({**self.issue, "number": 29})),
+            subprocess.TimeoutExpired("codex", 75),
+            listing,
+        ]
+        result = issue_pipeline.run(self.automation)
+        self.assertEqual(result["detected"]["unchanged"], [27, 28, 29])
+        self.assertEqual(result["dispatch"], {"label_missing": 1, "failed": 1})
+        # Reobserve the same versions and verify that successful, rejected and failed rows stay terminal.
+        (self.automation / "state" / "open-issues.json").unlink()
+        self.assertEqual(issue_pipeline.run(self.automation)["dispatch"], {})
+        self.assertEqual(self.cli.call_count, 5)
+        self.assertEqual([status for status, _ in self.entries()], ["ok", "label_missing", "failed"])
+
+    def test_pending_old_version_cannot_analyze_updated_issue(self):
+        snapshot = {**self.snapshot, "number": 28}
+        self.allowlist.write_text("[27, 28]", encoding="utf-8")
+        self.cli.side_effect = [
+            self.response(json.dumps([self.snapshot, snapshot])),
+            self.response(json.dumps(self.issue)),
+            self.response(self.events),
+        ]
+        self.assertEqual(issue_pipeline.run(self.automation)["dispatch"], {"ok": 1, "deferred": 1})
+        snapshot["updatedAt"] = "2026-01-02T00:00:00Z"
+        updated = self.response(json.dumps({**self.issue, **snapshot}))
+        self.cli.reset_mock()
+        self.cli.side_effect = [
+            self.response(json.dumps([self.snapshot, snapshot])),
+            updated, updated, self.response(self.events),
+        ]
+        self.assertEqual(issue_pipeline.run(self.automation)["dispatch"], {"version_changed": 1, "ok": 1})
+        self.assertEqual([status for status, _ in self.entries()], ["ok", "version_changed", "ok"])
+
+    def test_pipeline_rereads_allowlist_after_github_check(self):
+        def respond(command, **kwargs):
+            if command[:3] == ["gh", "issue", "list"]:
+                return self.response(json.dumps([self.snapshot]))
+            self.assertEqual(command[:3], ["gh", "issue", "view"])
+            self.allowlist.write_text("[]", encoding="utf-8")
+            return self.response(json.dumps(self.issue))
+
+        self.cli.side_effect = respond
+        self.assertEqual(issue_pipeline.run(self.automation)["dispatch"], {"not_allowlisted": 1})
         self.assertEqual(self.cli.call_count, 2)

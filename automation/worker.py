@@ -147,15 +147,15 @@ def analysis_prompt(issue):
     return ANALYSIS_INSTRUCTIONS + "\nReference data (JSON):\n" + json.dumps(payload)
 
 
-def analyze_issue(issue, cwd, *, metrics=None):
+def analyze_issue(issue, cwd, *, metrics=None, timeout=300):
     prompt = analysis_prompt(issue)
     if metrics is None:
-        analysis = run_cli(CODEX_COMMAND, cwd, 300, prompt=prompt)
+        analysis = run_cli(CODEX_COMMAND, cwd, timeout, prompt=prompt)
     else:
         metrics["codex_invocations"] = 1
         started = monotonic()
         try:
-            events = run_cli([*CODEX_COMMAND[:-1], "--json", "-"], cwd, 300, prompt=prompt)
+            events = run_cli([*CODEX_COMMAND[:-1], "--json", "-"], cwd, timeout, prompt=prompt)
         finally:
             metrics["codex_seconds"] = round(monotonic() - started, 3)
         messages = []

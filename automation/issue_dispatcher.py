@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Consume recorded OPEN issue changes and run locally approved analyses once."""
 import argparse
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import json
 import sqlite3
@@ -79,7 +79,7 @@ def check_github(issue, updated_at):
     return None
 
 
-def process(number, updated_at, allowlist, metrics):
+def process(number, updated_at, allowlist, metrics, *, codex_timeout=300, allowlist_path=None):
     if number not in allowlist:
         return "not_allowlisted", None
     with TemporaryDirectory(prefix="third-eye-worker-") as cwd:
@@ -87,19 +87,19 @@ def process(number, updated_at, allowlist, metrics):
         reason = check_github(issue, updated_at)
         if reason:
             return reason, None
+        if allowlist_path is not None and number not in read_allowlist(allowlist_path):
+            return "not_allowlisted", None
         result = output_path("results", analysis_run_id(number) + ".txt")
         analysis = analyze_issue({key: issue[key] for key in ("number", "title", "body")}, cwd,
-                                 metrics=metrics)
+                                 metrics=metrics, timeout=codex_timeout)
     write_output(result, analysis)
     return "ok", result.name
 
 
-def dispatch(automation=AUTOMATION):
-    allowlist = read_allowlist(automation / "issue-allowlist.json")
-    candidates = read_candidates(automation / "logs" / "issue-detector.jsonl")
+@contextmanager
+def open_ledger(automation):
     state_dir = automation / "state"
     state_dir.mkdir(mode=0o700, exist_ok=True)
-    counts = {}
     with closing(sqlite3.connect(state_dir / "issue-dispatcher.sqlite3")) as db:
         db.execute("PRAGMA synchronous = FULL")
         db.execute("""
@@ -110,13 +110,49 @@ def dispatch(automation=AUTOMATION):
                 PRIMARY KEY (issue, updated_at)
             )
         """)
+        yield db
+
+
+def enqueue(automation, rows):
+    try:
+        with open_ledger(automation) as db, db:
+            db.executemany("""
+                INSERT INTO versions (issue, updated_at, started_at, status)
+                VALUES (?, ?, ?, 'pending')
+                ON CONFLICT (issue, updated_at) DO NOTHING
+            """, ((row["number"], version(row["updatedAt"]), datetime.now(timezone.utc).isoformat())
+                  for row in rows))
+    except (sqlite3.Error, OverflowError, ValueError):
+        raise WorkerError("could not persist issue candidates") from None
+
+
+def dispatch(automation=AUTOMATION, *, automatic=False, max_checks=3, codex_timeout=300):
+    allowlist_path = automation / "issue-allowlist.json"
+    counts = {}
+    checks = 0
+    invocations = 0
+    with open_ledger(automation) as db:
+        if automatic:
+            candidates = db.execute("""
+                SELECT issue, updated_at FROM versions WHERE status = 'pending' ORDER BY rowid
+            """).fetchall()
+            if not candidates:
+                return counts
+        else:
+            candidates = read_candidates(automation / "logs" / "issue-detector.jsonl")
+        allowlist = read_allowlist(allowlist_path)
         for number, updated_at in candidates:
+            if automatic and (invocations or checks >= max_checks):
+                counts["deferred"] = counts.get("deferred", 0) + 1
+                continue
             # A committed claim survives failures and excludes concurrent consumers.
             with db:
                 claim = db.execute("""
                     INSERT INTO versions (issue, updated_at, started_at, status)
                     VALUES (?, ?, ?, 'started')
-                    ON CONFLICT (issue, updated_at) DO NOTHING
+                    ON CONFLICT (issue, updated_at) DO UPDATE
+                    SET status = 'started', started_at = excluded.started_at
+                    WHERE versions.status = 'pending'
                 """, (number, updated_at, datetime.now(timezone.utc).isoformat()))
             if claim.rowcount == 0:
                 counts["already_recorded"] = counts.get("already_recorded", 0) + 1
@@ -128,7 +164,13 @@ def dispatch(automation=AUTOMATION):
             }
             interrupted = False
             try:
-                status, detail = process(number, updated_at, allowlist, metrics)
+                if automatic:
+                    allowlist = read_allowlist(allowlist_path)
+                checks += int(number in allowlist)
+                status, detail = process(
+                    number, updated_at, allowlist, metrics, codex_timeout=codex_timeout,
+                    allowlist_path=allowlist_path if automatic else None,
+                )
             except WorkerError as exc:
                 status, detail = "failed", str(exc)
             except (OSError, UnicodeError):
@@ -144,6 +186,7 @@ def dispatch(automation=AUTOMATION):
                 """, (status, detail, json.dumps(metrics), datetime.now(timezone.utc).isoformat(),
                       number, updated_at))
             counts[status] = counts.get(status, 0) + 1
+            invocations += metrics["codex_invocations"]
             if interrupted:
                 break
     return counts
