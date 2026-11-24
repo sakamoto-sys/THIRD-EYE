@@ -105,7 +105,11 @@ def detect(automation=AUTOMATION):
                     changes["unchanged"].append(number)
 
             # Record the observation before advancing the comparison baseline.
-            log_event(log_path, status="observed", **changes)
+            candidates = [
+                {"number": number, "updatedAt": current[number]["updatedAt"]}
+                for kind in ("new", "updated") for number in changes[kind]
+            ]
+            log_event(log_path, status="observed", candidates=candidates, **changes)
             write_state(state_path, current)
         except (OSError, WorkerError) as exc:
             reason = str(exc) if isinstance(exc, WorkerError) else "local file operation failed"

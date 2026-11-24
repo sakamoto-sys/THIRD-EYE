@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from time import monotonic
 import unicodedata
 from uuid import uuid4
 
@@ -109,10 +110,13 @@ def github_env():
     }
 
 
-def fetch_issue(number, cwd):
+def fetch_issue(number, cwd, *, with_metadata=False):
+    fields = "number,state,title,body"
+    if with_metadata:
+        fields += ",updatedAt,labels"
     response = run_cli([
         "gh", "issue", "view", str(number), "--repo", REPOSITORY,
-        "--json", "number,state,title,body",
+        "--json", fields,
     ], cwd, 30, env=github_env())
     try:
         issue = json.loads(response)
@@ -125,6 +129,8 @@ def fetch_issue(number, cwd):
         or not all(isinstance(issue.get(key), str) for key in ("state", "title", "body"))
     ):
         raise WorkerError("gh returned unexpected issue data")
+    if with_metadata:
+        return issue
     if issue["state"] != "OPEN":
         raise WorkerError("issue is not OPEN")
     return {key: issue[key] for key in ("number", "title", "body")}
@@ -139,6 +145,50 @@ def analysis_prompt(issue):
         sources[name] = path.read_text(encoding="utf-8")
     payload = {"repository": REPOSITORY, "issue": issue, "sources": sources}
     return ANALYSIS_INSTRUCTIONS + "\nReference data (JSON):\n" + json.dumps(payload)
+
+
+def analyze_issue(issue, cwd, *, metrics=None):
+    prompt = analysis_prompt(issue)
+    if metrics is None:
+        analysis = run_cli(CODEX_COMMAND, cwd, 300, prompt=prompt)
+    else:
+        metrics["codex_invocations"] = 1
+        started = monotonic()
+        try:
+            events = run_cli([*CODEX_COMMAND[:-1], "--json", "-"], cwd, 300, prompt=prompt)
+        finally:
+            metrics["codex_seconds"] = round(monotonic() - started, 3)
+        messages = []
+        finished = failed = False
+        try:
+            for line in events.splitlines():
+                event = json.loads(line)
+                kind = event["type"]
+                if kind == "turn.completed":
+                    finished = True
+                    usage = event.get("usage")
+                    if isinstance(usage, dict):
+                        for key in ("input_tokens", "cached_input_tokens", "output_tokens"):
+                            value = usage.get(key)
+                            if type(value) is int and value >= 0:
+                                metrics[key] = value
+                elif kind in ("turn.failed", "error"):
+                    failed = True
+                elif kind == "item.completed":
+                    item = event["item"]
+                    if item["type"] == "agent_message":
+                        messages.append(item["text"])
+            analysis = "\n\n".join(messages) if finished and not failed else ""
+        except (KeyError, TypeError, ValueError, RecursionError):
+            raise WorkerError("codex returned invalid event data") from None
+    if not analysis.strip():
+        raise WorkerError("codex returned no analysis")
+    return analysis
+
+
+def analysis_run_id(number):
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return f"issue-{number}-{stamp}-{uuid4().hex}"
 
 
 def output_path(directory, filename):
@@ -253,8 +303,7 @@ def main(argv=None):
     if args.report:
         return report_result(number)
     label = f"{REPOSITORY} #{number}"
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    run_id = f"issue-{number}-{stamp}-{uuid4().hex}"
+    run_id = analysis_run_id(number)
     status = "failed"
     detail = "interrupted"
     log = None
@@ -268,10 +317,7 @@ def main(argv=None):
             result = output_path("results", run_id + ".txt")
             with TemporaryDirectory(prefix="third-eye-worker-") as cwd:
                 issue = fetch_issue(number, cwd)
-                prompt = analysis_prompt(issue)
-                analysis = run_cli(CODEX_COMMAND, cwd, 300, prompt=prompt)
-                if not analysis.strip():
-                    raise WorkerError("codex returned no analysis")
+                analysis = analyze_issue(issue, cwd)
             write_output(result, analysis)
             status, detail = "ok", str(result)
     except WorkerError as error:
