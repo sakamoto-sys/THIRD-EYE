@@ -17,6 +17,44 @@ python3 -B automation/issue_detector.py
 - 検知結果と失敗理由は `automation/logs/issue-detector.jsonl` に記録します。検知結果は状態の置き換え前に `observed` として記録し、保存に失敗した場合は `failed` を追記します。
 - タイトルは比較用の JSON データとして保存します。端末とログに出力する検知結果には Issue 番号だけを含めます。本文は取得対象外です。
 
+### macOS LaunchAgent で5分ごとに検知する
+
+`com.thirdeye.issue-detector.plist` は、この Mac mini の `shinichi` ユーザーと現在の開発フォルダ用です。設定ファイルは開発フォルダに置いてあります。登録すると、`/opt/homebrew/bin/python3 -B` で `automation/issue_detector.py` を読み込み時と以後300秒間隔で実行します。
+
+`PATH` の先頭は `/opt/homebrew/bin` で、Worker の `gh` 呼び出しは `/opt/homebrew/bin/gh` を使います。`HOME` を設定し、`GH_PROMPT_DISABLED=1` で CLI の対話プロンプトを無効にします。認証には同じ macOS ユーザーの GitHub CLI のキーチェーン認証を使用します。登録前の認証確認は、そのユーザーのログインセッションで行います。
+
+```sh
+/usr/bin/env -i HOME=/Users/shinichi PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin GH_PROMPT_DISABLED=1 /opt/homebrew/bin/gh auth status --hostname github.com
+```
+
+**初回登録**は実行を開始してよいときに、開発フォルダのルートで行います。launchd が出力先を開けるよう、登録前にログディレクトリを作成します。
+
+```sh
+mkdir -p automation/logs "$HOME/Library/LaunchAgents"
+cp automation/com.thirdeye.issue-detector.plist "$HOME/Library/LaunchAgents/"
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.thirdeye.issue-detector.plist"
+```
+
+**状態確認**では登録状態と直近の終了コードを確認できます。標準出力は `automation/logs/issue-detector.stdout.log`、標準エラーは `automation/logs/issue-detector.stderr.log` に記録します。実行の合間は待機状態になります。
+
+```sh
+launchctl print "gui/$(id -u)/com.thirdeye.issue-detector"
+```
+
+**停止**するには、現在のログインセッションから登録を解除します。
+
+```sh
+launchctl bootout "gui/$(id -u)/com.thirdeye.issue-detector"
+```
+
+**再開**するには、配置済みの設定ファイルを再登録します。
+
+```sh
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.thirdeye.issue-detector.plist"
+```
+
+`~/Library/LaunchAgents` に配置した設定は、Mac mini に同じユーザーで再ログインすると自動で読み込まれます。上記の停止は現在のセッションに限られます。スリープ中や電源停止中の実行は保証されません。異常終了時の即時再起動は無効で、次回の定期実行を待ちます。
+
 ## v0.2 Issue 分析と報告
 
 `sakamoto-sys/THIRD-EYE` の OPEN Issue を取得し、STEP27に関する読み取り専用の分析をCodexに依頼します。Python 3.11以降と、認証済みの `gh` CLI および `codex` CLI が必要です。追加のPythonパッケージは不要です。

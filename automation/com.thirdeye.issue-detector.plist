@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.thirdeye.issue-detector</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/opt/homebrew/bin/python3</string>
+        <string>-B</string>
+        <string>/Users/shinichi/AI-Workspace/THIRD-EYE/development/automation/issue_detector.py</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>/Users/shinichi/AI-Workspace/THIRD-EYE/development</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>/Users/shinichi</string>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>GH_PROMPT_DISABLED</key>
+        <string>1</string>
+    </dict>
+    <key>StartInterval</key>
+    <integer>300</integer>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <false/>
+    <key>StandardOutPath</key>
+    <string>/Users/shinichi/AI-Workspace/THIRD-EYE/development/automation/logs/issue-detector.stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/shinichi/AI-Workspace/THIRD-EYE/development/automation/logs/issue-detector.stderr.log</string>
+</dict>
+</plist>
