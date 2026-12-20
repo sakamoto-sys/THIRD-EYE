@@ -1,0 +1,238 @@
+--- a/audit.cjs
++++ b/audit.cjs
+@@ -23,7 +23,7 @@
+     let f={},missing=[];
+     try{f=form(h,race)}catch(e){missing.push(e.message)}
+     const j=table.find(r=>r.number===h.number);
+-    if(j?.issue8==null)missing.push('騎手未確定');
++    if(j?.issue4==null)missing.push('騎手未確定');
+     if(!f.distance?.full)missing.push('同条件全履歴未取得');
+     if(f.runs!==5)missing.push('5走未満または未取得');
+     if(f.weight==null)missing.push('馬体増減未取得');
+@@ -31,13 +31,13 @@
+     return {number:h.number,name:h.name,jockey:h.jockey,odds:h.odds,popularity:h.popularity,historySource:h.historySource,
+       asOf,source:x.source,components:f,storedBias:h.biasPoints,jockeyAudit:j??null,missing,total:null};
+   });
+-  why.push('距離・近走配点原典なし、騎手配点の適用保留','全入力の個別取得時刻・鮮度と3連複オッズ未検証');
++  why.push('距離・近走配点原典なし、騎手完全同率は保留','全入力の個別取得時刻・鮮度と3連複オッズ未検証');
+   return {version,race:[x.raceDate,race.venue,race.race],asOf,cutoff:new Date(cut).toISOString(),results:results.length,
+     missingPopularity:absent,observedType:complete?classify(rows.map(r=>r.odds)):null,
+     coverage:{saved:rows.length,odds:rows.filter(r=>r.components.oddsPoints!=null).length,
+       five:rows.filter(r=>r.components.runs===5).length,biasMatch:rows.filter(r=>r.components.bias!=null&&r.components.bias===r.storedBias).length,
+       weight:rows.filter(r=>r.components.weight!=null).length,fullDistance:rows.filter(r=>r.components.distance?.full).length,
+-      jockey:rows.filter(r=>r.jockeyAudit?.issue8!=null).length,completeScores:0},
++      jockey:rows.filter(r=>r.jockeyAudit?.issue4!=null).length,completeScores:0},
+     status:'BLOCKED',why,rows,prediction:null,purchase:null};
+ }
+ if(require.main===module){
+--- a/engine.cjs
++++ b/engine.cjs
+@@ -29,14 +29,24 @@
+     map.set(r.id,r);
+   }
+   const prefix=race.startsAt.slice(0,10).replaceAll('-','')+String(venues.indexOf(race.venue)+1).padStart(2,'0');
++  const day=prefix.slice(0,8);
++  const target=id=>!id.startsWith(day)||id.startsWith(prefix)&&Number(id.slice(10))<race.race;
++  for(const [id,r] of map){
++    ok(/^\d{12}$/.test(id)&&r.startsAt.slice(0,10).replaceAll('-','')===id.slice(0,8),'結果ID不整合');
++    if(!target(id)||[r.retrievedAt,r.observedAt].some(t=>t&&time(t)>end))map.delete(id);
++  }
++  expectedIds=expectedIds.filter(target);
+   if(debut)ok([1,2,3,4].every(i=>map.has(prefix+'0'+i)),'新馬1〜4R不足');
+   ok(expectedIds.length&&expectedIds.every(k=>map.has(k))&&map.size===unique(expectedIds).length,'全場照合不可');
++  const group=today=>weekendBoost({...input,results:[...map.values()].filter(r=>r.id.startsWith(day)===today)});
++  const sat=group(false),local=group(true);
++  const stats=(list,n)=>{const {rides,top3}=list.find(h=>h.number===n);return {rides,top3,rate:rides?top3/rides:null}};
+   const rows=weekendBoost({...input,results:[...map.values()]}).sort((a,b)=>b.top3*a.rides-a.top3*b.rides||b.rides-a.rides);
+   return rows.map((r,i)=>{
+     const tie=rows.some(s=>s!==r&&s.top3===r.top3&&s.rides===r.rides);
+     const points=t=>!r.rides||tie?null:(t[i]??0)*(double===true?2:1);
+     return {number:r.number,jockey:r.jockey,rides:r.rides,places:[1,2,3].map(k=>r.finishes.filter(f=>f===k).length),
+-      rate:r.rate,tie,issue4:points([5,3,2]),issue8:points([3,2,1]),legacy:r.boost};
++      saturday:stats(sat,r.number),today:stats(local,r.number),rate:r.rides?r.rate:null,tie,issue4:points([5,3,2]),issue8:points([3,2,1]),legacy:r.boost};
+   });
+ }
+ function form(h,race){
+--- /dev/null
++++ b/operations.cjs
+@@ -0,0 +1,95 @@
++'use strict'
++const fs=require('node:fs'),path=require('node:path')
++const {time,ok}=require('./engine.cjs')
++const {assess}=require('./predict.cjs')
++const {isDeepStrictEqual:equal}=require('node:util')
++const key=ns=>{
++ ok(ns.length===3&&new Set(ns).size===3&&ns.every(n=>Number.isInteger(n)&&n>=1&&n<=18),'馬番')
++ return [...ns].sort((a,b)=>a-b).join(',')
++}
++function settle(mode,bets,result){
++ ok(['actual','simulation'].includes(mode),'区分')
++ if(!bets)return {mode,status:'UNKNOWN'}
++ ok(result.status==='確定'&&result.url&&Number.isSafeInteger(result.per100)&&result.per100>0,'未確定')
++ const win=key(result.top3),tickets=new Set(bets.map(key))
++ ok(tickets.size===bets.length,'購入重複')
++ const hit=tickets.has(win),cost=tickets.size*500,payout=hit?5*result.per100:0
++ const pool=new Set(bets.flat()),axes=[...pool].filter(n=>bets.every(t=>t.includes(n)))
++ const reasons=[]
++ if(!cost)reasons.push('見送り')
++ else if(hit&&payout<cost)reasons.push('的中トリガミ')
++ else if(!hit){
++  if(axes.some(n=>!result.top3.includes(n)))reasons.push('全点共通馬着外')
++  reasons.push(result.top3.every(n=>pool.has(n))?'組合せ漏れ':'候補漏れ')
++ }
++ return {mode,status:'確定',win,hit,cost,payout,net:payout-cost,reasons}
++}
++function summary(records){
++ return ['actual','simulation'].map(mode=>{
++  const all=records.map(r=>r[mode]),valid=all.filter(x=>x?.mode===mode&&x.status==='確定')
++  let cost=0,payout=0,peak=0,drawdown=0,hits=0,count=0
++  for(const x of valid){
++   cost+=x.cost;payout+=x.payout;hits+=Number(x.hit);if(x.cost)count++
++   peak=Math.max(peak,payout-cost);drawdown=Math.max(drawdown,peak-payout+cost)
++  }
++  return {mode,count,unknown:all.length-valid.length,hits,cost,payout,net:payout-cost,returnPct:cost?100*payout/cost:null,drawdown}
++ })
++}
++function snapshot(x,initial){
++ const id=[x.raceDate,x.race.venue,x.race.race],q=id[1]+id[2]+'R'
++ if(initial){
++  ok(equal(id,[initial.raceDate,initial.race.venue,initial.race.race]),'別レース')
++  ok(time(initial.asOf)<=time(x.asOf)&&time(x.asOf)===time(x.race.startsAt)-900000,'締切不一致')
++ }
++ const report=assess(x,id[0],q)
++ const changes=[]
++ function diff(a,b,p){
++  if(equal(a,b))return
++  if(a&&b&&typeof a==='object'&&typeof b==='object'){
++   for(const k of new Set([...Object.keys(a),...Object.keys(b)]))diff(a[k],b[k],p+'.'+k)
++  }else changes.push({field:p,before:a??null,after:b??null})
++ }
++ if(initial)diff(initial,x,'input')
++ return {report,changes,input:x}
++}
++// A clock tick consumes only data proven available at the cutoff.
++async function tick(dir,job,now,io){
++ const {initial,startsAt,endedAt,lastEnd}=job
++ const {raceDate,race}=initial
++ require('./predict.cjs').parse(race.venue+race.race+'R')
++ ok(/^\d{4}-\d\d-\d\d$/.test(raceDate)&&startsAt.startsWith(raceDate),'日付')
++ const base=path.join(dir,raceDate+'-'+race.venue+'-'+race.race+'-')
++ fs.mkdirSync(dir,{recursive:true,mode:0o700})
++ const save=(p,v)=>fs.writeFileSync(p,JSON.stringify(v,null,2),{flag:'wx',mode:0o600})
++ const read=p=>JSON.parse(fs.readFileSync(p))
++ const cut=time(startsAt)-900000,final=base+cut+'.json',done=base+cut+'-result.json'
++ if(!fs.existsSync(base+'initial.json'))save(base+'initial.json',snapshot(initial))
++ const original=read(base+'initial.json').input
++ if(now>=cut&&!fs.existsSync(final)){
++  const x=await io.atCutoff(job,cut)
++  if(x){
++   ok(x.race.startsAt===startsAt,'発走変更')
++   save(final,snapshot(x,original))
++  }
++ }
++ if(endedAt&&now>=time(endedAt)&&!fs.existsSync(done)){
++  const slot=Math.floor((now-time(endedAt))/600000),mark=done+'.poll-'+slot
++  if(!fs.existsSync(mark)){
++   const result=await io.result(job)
++   if(result?.status==='確定'){
++    const r=fs.existsSync(final)?read(final).report:null
++    const bets=r?.prediction?.tickets?.map(t=>t.key.split(',').map(Number))
++    const boosts=r?.rows.map(h=>({number:h.number,placed:result.top3.includes(h.number),jockey:h.jockeyPoints,components:h.components}))
++    save(done,{endedAt,result,boosts,actual:settle('actual',job.confirmedBets,result),simulation:settle('simulation',bets,result)})
++   }
++   save(mark,{now})
++  }
++ }
++ if(lastEnd&&now>=time(lastEnd)+3600000){
++  const records=fs.readdirSync(dir).filter(f=>f.startsWith(raceDate+'-')&&f.endsWith('-result.json')).map(f=>read(path.join(dir,f))).sort((a,b)=>time(a.endedAt)-time(b.endedAt))
++  const daily=path.join(dir,raceDate+'-summary-'+records.length+'.json')
++  if(!fs.existsSync(daily))save(daily,{now,settled:records.length,summary:summary(records)})
++ }
++ return {final:fs.existsSync(final),settled:fs.existsSync(done)}
++}
++module.exports={settle,summary,snapshot,tick}
+--- a/predict.cjs
++++ b/predict.cjs
+@@ -41,7 +41,10 @@
+    近走:none?'対象外':rank(f.observedTop2Rate),馬体:debut&&f.weight==null?'対象外':val(f.weight),
+    単勝:val(f.oddsPoints),人気:val(f.excess),間隔:none?'対象外':val(f.gap),馬場:none?'対象外':rank(f.bias)};
+   if(!mult)row.jockeyAudit=null;
+-  row.partial=[f.oddsPoints,f.excess,f.gap,f.weight].filter(Number.isFinite).reduce((s,v)=>s+v,null);
++  const missing=new Set(h.conflicts||[]);
++  row.jockeyPoints=missing.has('jockey')?null:row.jockeyAudit?.issue4??null;
++  row.items.騎手=row.jockeyPoints!=null?'適用済':row.jockeyAudit?.tie?'同率保留':'未取得';
++  row.partial=[...(missing.has('odds')||!h.oddsAt?[]:[f.oddsPoints,f.excess]),missing.has('recent')?null:f.gap,missing.has('weight')?null:f.weight,row.jockeyPoints].filter(Number.isFinite).reduce((s,v)=>s+v,null);
+  }
+  const dispersion=require('./dispersion.cjs').inspect(a.rows,!!a.observedType,r.limits);
+  let gate;
+@@ -55,7 +58,15 @@
+   missing:gate.missing,total:gate.total,rate:gate.missingRate,reason:gate.reason,
+   details:gate.rows?.filter(h=>h.missing.length).map(h=>({number:h.number,missing:h.missing}))};
+  const prediction=allowed&&gate.tickets?gate:null;
+- const why=allowed?[]:[gate.reason,...a.why];
++ const why=[...new Set([...(allowed?[]:[gate.reason]),...a.why])];
++ const order=a.rows.filter(h=>Number.isFinite(h.partial)).sort((a,b)=>b.partial-a.partial);
++ for(const h of order)h.partialRank=1+order.findIndex(j=>j.partial===h.partial);
++ a.label=allowed?'暫定予想（部分点・総合順位未確定）':eligibility.status;
++ a.startsAt=race.startsAt;
++ a.sources=x.attempts??[];
++ a.entrySource=x.entrySource;
++ a.entryRetrievedBy=x.entryRetrievedBy;
++ a.entryObservedAt=x.entryObservedAt;
+  return {...a,eligibility,prediction,why,status:allowed?gate.status:eligibility.status,dispersion,version:r,multiplier:mult,cutoffJST:new Date(cut+32400000).toISOString().slice(0,19)+'+09:00',mode:'v3.3 隔離検算・欠損20％以下許容'};
+ }
+ function run(q,day=new Date(Date.now()+32400000).toISOString().slice(0,10),feed){
+--- /dev/null
++++ b/test-operations.cjs
+@@ -0,0 +1,36 @@
++const {test}=require('node:test'),a=require('node:assert/strict'),fs=require('node:fs')
++const {tick,settle,summary}=require('./operations.cjs')
++const {riders}=require('./engine.cjs')
++const result={status:'確定',top3:[3,2,1],url:'https://example.org',per100:120}
++test('実購入不明・仮想分離・損益',()=>{
++ const s=summary([{actual:settle('actual',null,result),simulation:settle('simulation',[[1,2,3],[2,3,4]],result)}])
++ a.equal(s[0].unknown,1);a.equal(s[1].net,-400);a.equal(s[1].returnPct,60)
++ a.throws(()=>settle('actual',[[1,2,3],[3,2,1]],result))
++})
++test('土曜他場含む・日曜他場と対象R除外・倍率',()=>{
++ const horses=[1,2,3].map(number=>({number,jockey:'J'+number}))
++ const race={venue:'阪神',race:5,distance:1600,startsAt:'2026-12-20T13:00:00+09:00',horses}
++ const results=['190601','200901','200902','200903','200904','200601','200905'].map((s,i)=>{
++ const day='2026-12-'+s.slice(0,2)
++ return {id:'202612'+s,status:'確定',distance:1600,startsAt:day+'T10:00:00+09:00',confirmedAt:day+'T10:10:00+09:00',results:horses.map(({jockey},j)=>({jockey,finish:i<5-j?j+1:j+4}))}
++ })
++ for(const double of [true,false]){
++ const r=riders({race,results,asOf:'2026-12-20T12:45:00+09:00'},{expectedIds:results.map(x=>x.id),debut:true,double})
++ a.deepEqual(r.map(x=>x.issue4),double?[10,6,4]:[5,3,2]);a.equal(r[0].saturday.rides,1);a.equal(r[0].today.rides,4)
++ }
++})
++test('保存入力で15分前・結果再照会・日報境界を模擬',async()=>{
++ const initial=structuredClone(require(process.env.HOME+'/AI-Workspace/THIRD-EYE/isolated-TE-20261219-V31/hanshin9.json'))
++ initial.race.className='1勝クラス'
++ const dir=fs.mkdtempSync('/tmp/te33-'),startsAt=initial.race.startsAt,t=Date.parse(startsAt),end=t+120000,endedAt=new Date(end).toISOString()
++ const job={initial,startsAt,endedAt,lastEnd:endedAt}
++ let polls=0
++ const run=now=>tick(dir,job,now,{atCutoff:async()=>({...initial,asOf:'2026-12-19T14:05:00+09:00'}),result:async()=>++polls===2?result:null})
++ try{
++ a.equal((await run(t-900001)).final,false);a.equal((await run(t-900000)).final,true)
++ await run(end);await run(end+599999);a.equal(polls,1)
++ a.equal((await run(end+600000)).settled,true)
++ const daily=()=>fs.readdirSync(dir).some(x=>x.includes('summary'))
++ await run(end+3599999);a.equal(daily(),false);await run(end+3600000);a.equal(daily(),true)
++ }finally{fs.rmSync(dir,{recursive:true})}
++})
+--- a/test.cjs
++++ b/test.cjs
+@@ -30,10 +30,10 @@
+  a.deepEqual(riders(x,{...options,double:true}).map(r=>r.issue8),[6,4,2]);
+  a.throws(()=>riders({...x,results:results.slice(1)},options),/新馬/);
+ });
+-test('他場と騎乗数優先・完全同率保留',()=>{
++test('当日他場除外・完全同率保留',()=>{
+  const r={...results[0],id:'202612190701',results:[results[0].results[1]]};
+  const rows=riders({...x,results:[results[0],r]},{expectedIds:[results[0].id,r.id]});
+- a.equal(rows[0].jockey,'J1');a.equal(rows[1].issue8,null);
++ a.ok(rows.every(h=>h.rides===1&&h.issue4===null));
+ });
+ test('締切後・発走変更・未確定結果',()=>{
+  a.throws(()=>audit({...x,asOf:stamp('13:31')}));a.throws(()=>audit({...x,race:{...race,startsAt:stamp('13:40')}}));
