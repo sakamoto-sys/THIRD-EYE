@@ -1,0 +1,485 @@
+diff --git a/bridge.cjs b/bridge.cjs
+--- a/bridge.cjs
++++ b/bridge.cjs
+@@ -51,19 +51,30 @@
+ }
+ const base=()=>{const p=path.join(home,'AI-Workspace/THIRD-EYE');const dirs=fs.readdirSync(p).filter(d=>d.startsWith('isolated-v051.'));ok(dirs.length===1,'LINEパス');return require(path.join(p,dirs[0],'te_v051_c11/prediction_candidate/weekend-report.cjs'))}
+ function payout(html,result){
+- const clean=s=>s.replace(/<[^>]+>/g,' ').normalize('NFKC').replace(/\s+/g,' ').trim()
+- ok(!/返還|特払|同着/.test(clean(html).replace(/返還馬なし/g,'')),'要個別精算')
+- const top=result.results.filter(a=>a.finish&&a.finish<=3).map(a=>a.number).sort((a,b)=>a-b)
+- ok(top.length===3,'入着数')
++ const clean=s=>s.replace(/<[^>]+>/g,' ').normalize('NFKC').replace(/&nbsp;/g,' ').replace(/\s+/g,' ').trim()
++ const body=clean(html).replace(/3\s*連\s*複/g,'3連複').replace(/3\s*連\s*単/g,'3連単')
++ const part=body.split('3連複').at(-1).split('3連単')[0]
++ ok(body.includes('3連複')&&!/特払|返還馬番|返還対象/.test(part),'払戻要確認')
++ const top=result.results.filter(a=>a.finish&&a.finish<=3).map(a=>a.number)
++ const pay={}
++ for(const m of part.matchAll(/(\d{1,2})\s*[-−ー‐]\s*(\d{1,2})\s*[-−ー‐]\s*(\d{1,2})\s+([\d,]+)\s*円/g)){
++  const nums=m.slice(1,4).map(Number).sort((a,b)=>a-b),amount=Number(m[4].replaceAll(',',''))
++  ok(nums.every(n=>top.includes(n))&&new Set(nums).size===3&&amount>0,'払戻組不一致')
++  pay[nums.join('-')]=amount
++ }
++ const hit=new Set(Object.keys(pay).flatMap(k=>k.split('-').map(Number)))
++ ok(top.length>=3&&top.every(n=>hit.has(n)),'払戻不足')
++ const withdrawn=[]
+  for(const [row] of html.matchAll(/<tr\b[^>]*>[\s\S]*?<\/tr>/gi)){
+-  const str=clean(row).replace(/3\s*連\s*複/,'3連複')
+-  const m=str.match(/3連複\s+(\d+)\D+?(\d+)\D+?(\d+)\s+([\d,]+)\s*円/)
+-  if(m&&m.slice(1,4).map(Number).sort((a,b)=>a-b).join('-')===top.join('-')&&+m[4].replaceAll(',','')>0)
+-   return {pay:{[top.join('-')]:Number(m[4].replaceAll(',',''))},refunds:[],url:result.source,at:result.confirmedAt}
++  const cells=[...row.matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/gi)].map(m=>clean(m[1]))
++  if(['除外','取消'].includes(cells[0])&&/^\d+$/.test(cells[2]))withdrawn.push(+cells[2])
+  }
+- throw Error('3連複払戻未確認')
++ ok(!/返還馬番|競走除外|出走取消/.test(body.split('払戻金').at(-1))||withdrawn.length,'返還要確認')
++ return {pay,withdrawn,refunds:[],url:result.source,at:result.confirmedAt}
+ }
+ async function main(op,x){
++ if(op==='harvest')return require('./live.cjs').harvest(x)
++ if(op==='refresh')return evaluate(await require('./live.cjs').refresh(x))
+  if(op==='evaluate')return evaluate(x)
+  if(op==='send'){
+   ok(x.msg.type==='flex'&&x.id.startsWith('te33:'),'カード')
+@@ -80,7 +91,7 @@
+   return true
+  }
+  if(op==='poll'){
+-  const links=await base().findResultLinks([x.day.replaceAll('-','')])
++  const links=await require('./live.cjs').index([x.day.replaceAll('-','')],Date.now()+60000)
+   const out={}
+   for(const key of x.ids){
+    if(!links.has(key))continue
+@@ -88,7 +99,9 @@
+     const url=new URL('https://www.jra.go.jp/JRADB/accessS.html?CNAME='+encodeURIComponent(links.get(key)))
+     const res=await fetch(url,{redirect:'error',signal:AbortSignal.timeout(10000)})
+     ok(res.ok,'HTTP')
+-    const html=new TextDecoder('shift_jis').decode(await res.arrayBuffer())
++    const raw=await res.arrayBuffer()
++    let html
++    try{html=new TextDecoder('utf-8',{fatal:true}).decode(raw)}catch{html=new TextDecoder('shift_jis').decode(raw)}
+     const result=require('./parsers.cjs').result(html,url,new Date().toISOString())
+     ok(result.id===key,'レース不一致')
+     out[key]=payout(html,result)
+diff --git a/live.cjs b/live.cjs
+new file mode 100644
+--- /dev/null
++++ b/live.cjs
+@@ -0,0 +1,88 @@
++'use strict'
++const {time,ok}=require('./engine.cjs')
++const {venues}=require('./baseline.cjs')
++const {teiClean,result}=require('./parsers.cjs')
++const {jra}=require('./sources.cjs')
++const jst=ms=>new Date(ms+32400000).toISOString().slice(0,19)+'+09:00'
++function className(html){
++ const text=teiClean(html.match(/class="date_line">([\s\S]{0,6000})/)?.[1]?.split('本賞金')[0]).normalize('NFKC').replace(/\s/g,'')
++ if(/障害/.test(text))return null
++ const labels=['新馬','未勝利','1勝クラス','2勝クラス','3勝クラス','G1','G2','G3','オープン']
++ return labels.find(s=>text.includes(s))||null
++}
++async function page(url,until){
++ const ms=Math.min(8000,until-Date.now())
++ ok(ms>0,'締切超過')
++ const res=await fetch(url,{redirect:'error',signal:AbortSignal.timeout(ms)})
++ ok(res.ok,'JRA '+res.status)
++ const b=await res.arrayBuffer()
++ ok(Date.now()<=until,'受信遅延')
++ try{return new TextDecoder('utf-8',{fatal:true}).decode(b)}catch{return new TextDecoder('shift_jis').decode(b)}
++}
++const root='https://www.jra.go.jp'
++const urlFor=c=>root+'/JRADB/accessS.html?CNAME='+encodeURIComponent(c)
++function menu(html,dates){
++ const links=new Map()
++ for(const [code,v,n,d] of html.matchAll(/pw01sde\d{2}(\d{2})\d{8}(\d{2})(\d{8})\/[\da-f]+/gi))
++  if(dates.includes(d))links.set(d+v+n,code)
++ return links
++}
++async function index(dates,until){
++ const top=await page(root+'/keiba/',until)
++ const links=menu(top,dates)
++ const indexCode=top.match(/pw01sli\d+\/[\da-f]+/i)?.[0]
++ if(indexCode){
++  const html=await page(urlFor(indexCode),until)
++  for(const [code,v,d] of html.matchAll(/pw01srl\d{2}(\d{2})\d{8}(\d{8})\/[\da-f]+/gi)){
++   if(!dates.includes(d))continue
++   const list=menu(await page(urlFor(code),until),dates)
++   for(const [id,c] of list)links.set(id,c)
++  }
++ }
++ for(const [prefix,c] of new Map([...links].map(([id,c])=>[id.slice(0,10),c]))){
++  for(const [id,code] of menu(await page(urlFor(c),until),dates))if(id.startsWith(prefix))links.set(id,code)
++ }
++ return links
++}
++async function harvest(x){
++ const r=x.race,cut=time(r.startsAt)-900000
++ const date=x.raceDate.replaceAll('-',''),day=new Date(x.raceDate+'T00:00:00Z'),dates=[date]
++ if(day.getUTCDay()===0)dates.push(new Date(+day-86400000).toISOString().slice(0,10).replaceAll('-',''))
++ const prefix=date+String(venues.indexOf(r.venue)+1).padStart(2,'0')
++ const links=await index(dates,cut)
++ const ids=[...links.keys()].filter(id=>id.startsWith(prefix)&&+id.slice(-2)<r.race||id.startsWith(dates[1]||'!'))
++ const expected=Array.from({length:r.race-1},(_,i)=>prefix+String(i+1).padStart(2,'0'))
++ const prior=ids.filter(k=>!k.startsWith(date))
++ const verified=expected.every(k=>links.has(k))&&(dates.length===1||prior.length>0&&[...new Set(prior.map(k=>k.slice(0,10)))].every(pre=>Array.from({length:12},(_,i)=>pre+String(i+1).padStart(2,'0')).every(k=>links.has(k))))
++ const results=[]
++ for(const id of ids){
++  if(x.cached?.[id]&&time(x.cached[id].confirmedAt)<cut){results.push(x.cached[id]);continue}
++  try{
++   const url=new URL(urlFor(links.get(id)))
++   const html=await page(url,cut)
++   const v=result(html,url,jst(Date.now()))
++   if(v.id===id&&time(v.confirmedAt)<cut)results.push(v)
++  }catch(e){if(Date.now()>=cut)throw e}
++ }
++ return {results,expectedIds:verified?ids:[],verified}
++}
++async function refresh(x){
++ const r=x.race,cut=time(r.startsAt)-900000
++ const [entry,attempts]=await Promise.all([jra(x.source,cut,[x.raceDate,r.venue,r.race].join('/')),require('./crawl.cjs').crawl(x)])
++ const fresh=entry.value
++ const horses=fresh.race.horses
++ ok(fresh.race.className&&horses.length>=3,'JRAクラス未確認')
++ for(const h of horses){
++  const prior=r.horses.find(a=>a.number===h.number&&a.name===h.name&&a.historySource===h.historySource)
++  h.oddsAt=entry.observedAt
++  if(prior&&time(x.asOf)<=cut){
++   h.history=prior.history||[]
++   h.historyAt=x.asOf
++   if(prior.fullHistory===true)h.fullHistory=true
++  }
++  if(fresh.race.className==='新馬'&&!h.history?.length){h.starts=0;h.fullHistory=true;h.history=[]}
++  else if(h.starts!=null&&h.starts===h.history?.length)h.fullHistory=true
++ }
++ return {...fresh,results:x.results||[],expectedIds:x.expectedIds||[],expectedNumbers:horses.map(h=>h.number),entrySource:x.source,entryObservedAt:entry.observedAt,entryRetrievedBy:entry.retrievedAt,asOf:jst(Date.now()),attempts}
++}
++module.exports={className,page,menu,index,harvest,refresh,urlFor}
+diff --git a/sources.cjs b/sources.cjs
+--- a/sources.cjs
++++ b/sources.cjs
+@@ -42,12 +42,15 @@
+   let value;
+   if(url.pathname.endsWith('D.html')){
+     value=importEntries(html,raw);
++    value.race.className=require('./live.cjs').className(html);
+     Object.assign(value.race,entryConditions(html,value.race.surface));
+     value.race.startsAt=value.raceDate+'T'+value.race.time+':00+09:00';
+     ok(time(value.race.startsAt)-900000===cutoff&&subject===[value.raceDate,value.race.venue,value.race.race].join('/'),'出馬表変更');
+     for(const h of value.race.horses){
+       const tr=[...html.matchAll(/<tr\b[^>]*>[\s\S]*?<\/tr>/gi)].map(m=>m[0]).find(s=>s.includes(h.name)&&s.includes('class="horse"'));
+       const dw=teiClean(tr).normalize('NFKC').match(/\b\d{3}\s*kg\s*\(\s*([+-]?\d{1,2})\s*\)/i);
++      const record=teiClean(tr).normalize('NFKC').match(/(?:^|[^0-9])(\d+)戦\s*\d+勝/);
++      if(record)h.starts=Number(record[1]);
+       h.weightChange=dw?Number(dw[1]):null;
+     }
+   }else if(url.pathname.endsWith('S.html')){
+diff --git a/runner.py b/runner.py
+--- a/runner.py
++++ b/runner.py
+@@ -12,7 +12,9 @@
+ def deliver(db,now):
+  for id,p in records(db,'カード').items():
+   if id in records_cache(db,'入列') or p['expires']<=now.timestamp()*1000:continue
+-  if bridge('send',p):put(db,'入列',id,{'at':now.isoformat()})
++  try:
++   if bridge('send',p):put(db,'入列',id,{'at':now.isoformat()})
++  except Exception as e:put(db,'エラー',id+'@'+now.isoformat(),str(e))
+ def period(now,unit):
+  d=now.date();end=d-dt.timedelta(days=1)
+  if unit=='週次':start=d-dt.timedelta(days=7)
+@@ -26,9 +28,9 @@
+   if 'cost' in r:
+    res=records(db,'精算')[r['id']]
+    queue(db,'結果'+r['id'],result_card(r,res,stats(list(filter(day,main)))),now+dt.timedelta(hours=3))
+- ends=records(db,'終了')
++ ends={**records(db,'終了観測'),**records(db,'終了')}
+  if today in ends and now>=stamp(ends[today])+dt.timedelta(hours=1):
+-  queue(db,'日次'+today,rollup('日次',now.strftime('%Y/%m/%d  %H:%M JST'),list(filter(day,main)),main),now+dt.timedelta(hours=10))
++  queue(db,'日次'+today,rollup('日次',now.strftime('%Y/%m/%d  %H:%M JST')+('  最終確定確認基準' if today not in records_cache(db,'終了') else ''),list(filter(day,main)),main),now+dt.timedelta(hours=10))
+  if now.hour>=9:
+   for unit,due in [('週次',now.weekday()==0),('月次',now.day==1),('四半期',now.day==1 and now.month in (1,4,7,10))]:
+    if not due:continue
+@@ -38,8 +40,11 @@
+  inputs=ROOT/'incoming';inputs.mkdir(exist_ok=True)
+  local={p.stem:p for p in inputs.glob('*.json')}
+  for p in (STATE/'races').glob(str(now.date())+'-*.json'):
+-  if p.stem not in local and 'expectedNumbers' in json.loads(p.read_text()):local[p.stem]=p
+- for p in sorted(local.values()):
++  if p.stem not in local:local[p.stem]=p
++ def priority(p):
++  if p.parent!=STATE/'races':return 0
++  return stamp(json.loads(p.read_text())['race']['startsAt']).timestamp()
++ for p in sorted(local.values(),key=priority):
+   x=json.loads(p.read_text());k=p.stem
+   if k.startswith('end-'):
+    if stamp(x['end'])<=now and str(stamp(x['end']).date())==k[4:]:put(db,'終了',k[4:],x['end'])
+@@ -58,8 +63,32 @@
+   if k in records_cache(db,'予想'):continue
+   r=x['race'];cut=stamp(r['startsAt'])-dt.timedelta(minutes=15)
+   if k!=f"{x['raceDate']}-{r['venue']}-{r['race']}":raise ValueError('開催キー')
++  native=p.parent==STATE/'races' and 'expectedNumbers' not in x
++  if native and now>=cut and not any(key.startswith(k+'@') for key in records_cache(db,'候補')):
++   if k in records_cache(db,'監視'):put(db,'予想',k,dict(input=x,at=None,version='v3.3',status='生成失敗',bets=None,reason='公式入力未確定'))
++   continue
++  if native and cut-dt.timedelta(minutes=14)<=now<cut:
++   if k not in records_cache(db,'監視'):put(db,'監視',k,now.isoformat())
++   if now<cut-dt.timedelta(seconds=75):
++    slot=k+'@'+str(int(now.timestamp()//180))
++    if slot not in records_cache(db,'収集'):
++     put(db,'収集',slot,now.isoformat())
++     try:
++      manifest=bridge('harvest',dict(x,cached={i:q for i,q in records(db,'騎手確定').items() if i[:8] in {str(now.date()).replace('-',''),str(now.date()-dt.timedelta(days=1)).replace('-','')}}))
++      for item in manifest['results']:
++       if item['id'] not in records_cache(db,'騎手確定'):put(db,'騎手確定',item['id'],item)
++      put(db,'対象一覧',slot,manifest['expectedIds'])
++     except Exception as e:put(db,'エラー',slot,str(e))
++    continue
++   manifests=records(db,'対象一覧')
++   latest=sorted(i for i in manifests if i.startswith(k+'@'))
++   x['expectedIds']=manifests[latest[-1]] if latest else []
++   cache=records(db,'騎手確定')
++   x['results']=[cache[i] for i in x['expectedIds'] if i in cache]
+   if cut-dt.timedelta(seconds=70)<=now<cut:
+-   v=bridge('evaluate',x)
++   try:v=bridge('refresh' if native else 'evaluate',x)
++   except Exception as e:
++    put(db,'エラー',k+'@'+now.isoformat(),str(e));continue
+    if stamp(v['at'])<=cut:put(db,'候補',k+'@'+v['at'],v)
+   if now>=cut:
+    snapshots=[v for id,v in records(db,'候補').items() if id.startswith(k+'@')]
+@@ -69,20 +98,35 @@
+     first=min(snapshots,key=lambda z:z['at'])
+     v['changes']={q:[first.get(q),v.get(q)] for q in ['bets','plan','mult','grade','market','status'] if first.get(q)!=v.get(q)}
+     freeze(db,v)
+-    if now<stamp(r['startsAt']) and v['version']=='v3.3':queue(db,'予想'+k,prediction(v),stamp(r['startsAt']))
++    if now<stamp(r['startsAt']) and v['version']=='v3.3' and v['status']!='生成失敗':queue(db,'予想'+k,prediction(v),stamp(r['startsAt']))
+    else:put(db,'予想',k,dict(input=x,at=None,version='v3.3',status='生成失敗',bets=None,reason='締切前保存なし'))
+ def poll(db,now):
+  due={}
+- for k,x in records(db,'予想').items():
+-  if k in records_cache(db,'精算') or not x.get('bets'):continue
++ targets={**records(db,'旧版'),**records(db,'予想')}
++ for k,x in targets.items():
++  if k in records_cache(db,'精算') or (not x.get('bets') and x['input']['race']['race']!=12):continue
+   start=stamp(x['input']['race']['startsAt'])
+-  if not start<now<start+dt.timedelta(days=2):continue
++  if not start<now<start+dt.timedelta(days=2) or k[:10]<'2026-12-20':continue
+   slot=k+':'+str(int((now-start).total_seconds()//600))
+   if slot in records_cache(db,'照会'):continue
+   put(db,'照会',slot,now.isoformat());due.setdefault(k[:10],{})[jraid(x)]=k
+  for d,ids in due.items():
+-  for id,res in bridge('poll',dict(day=d,ids=list(ids))).items():
+-   if 'pay' in res:put(db,'精算',ids[id],res)
++  try:results=bridge('poll',dict(day=d,ids=list(ids)))
++  except Exception as e:
++   put(db,'エラー',d+'@'+now.isoformat(),str(e));continue
++  for id,res in results.items():
++   if 'pay' in res:
++    if res.get('withdrawn'):
++     import itertools
++     res['refunds']=[trio(t) for t in itertools.combinations(range(1,19),3) if set(t).intersection(res['withdrawn'])]
++    put(db,'精算',ids[id],res)
++   elif 'error' in res:put(db,'エラー',id+'@'+now.isoformat(),res['error'])
++ # Record observation separately from an official end time.
++ date=str(now.date());settled=records(db,'精算')
++ today={k:x for k,x in targets.items() if k.startswith(date)}
++ finals=[k for k,v in today.items() if v['input']['race']['race']==12]
++ if today and len(finals)==len({v['input']['race']['venue'] for v in today.values()}) and all(k in settled for k in finals):
++  if date not in records_cache(db,'終了観測'):put(db,'終了観測',date,max((settled[k]['at'] for k in finals),key=stamp))
+ def upload(db):
+  data=rows(db);keys='day id venue surface distance cls mult grade market n version model status at start outcome cost income net hit refund'.split()
+  def table(old):
+@@ -94,7 +138,8 @@
+  now=dt.datetime.now(JST);db=open_db()
+  with (ROOT/'worker.lock').open('w') as lock:
+   fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+-  for fn in [lambda:archive(db),lambda:sync(db,now),lambda:poll(db,now),lambda:digest(db,now),lambda:export(db),lambda:upload(db)] + ([lambda:deliver(db,now)] if live else []):
++  send=[lambda:deliver(db,dt.datetime.now(JST))] if live else []
++  for fn in [lambda:sync(db,now)]+send+[lambda:archive(db),lambda:poll(db,now),lambda:digest(db,now),lambda:export(db),lambda:upload(db)]+send:
+    try:fn()
+    except Exception as e:
+     put(db,'エラー',dt.datetime.now(JST).isoformat(),str(e)[:260]);print(str(e)[:260],file=sys.stderr)
+diff --git a/line_hook.py b/line_hook.py
+new file mode 100644
+--- /dev/null
++++ b/line_hook.py
+@@ -0,0 +1,54 @@
++from ledger import *
++import sys,subprocess,shutil,time,tempfile,stat
++def source():
++ paths=list((Path.home()/'AI-Workspace/THIRD-EYE').glob('isolated-v051.*/te_v051_c11/prediction_candidate/line-bot.cjs'))
++ if len(paths)!=1:raise RuntimeError('既存サービスを特定できません')
++ return paths[0]
++def patched(body):
++ marker='// THIRD EYE REPORT CARD 3.3.1'
++ if marker in body:return body
++ key='function forecastCard(forecast, time) {'
++ if body.count(key)!=1:raise RuntimeError('旧版の構造を再照合してください')
++ hook="""
++  // THIRD EYE REPORT CARD 3.3.1
++  try {
++    const msg = JSON.parse(require('node:child_process').execFileSync(PYTHON_EXE, [RENDER_SCRIPT], {
++      input: JSON.stringify([forecast,time]), encoding: 'utf8', timeout: 3500, stdio: ['pipe','pipe','pipe']
++    }))
++    if (msg.type === 'flex' && msg.contents) return msg
++  } catch { console.error('Third Eye card unavailable; using previous layout') }
++""".replace('PYTHON_EXE',json.dumps(sys.executable)).replace('RENDER_SCRIPT',json.dumps(str(ROOT/'render_line.py')))
++ return body.replace(key,key+hook)
++def probe():
++ p=source();old=p.read_text();new=patched(old)
++ subprocess.run(['node','--check','--input-type=commonjs'],input=new,text=True,check=True)
++ f=next(p for p in sorted((STATE/'forecasts').glob('*.json')) if (STATE/'races'/p.name).is_file() and (ROOT/'history.sqlite').exists())
++ r=json.loads((STATE/'races'/f.name).read_text())
++ data=[json.loads(f.read_text()),r['race']['time']]
++ fixture="const mod={exports:{}};const req=require('node:module').createRequire(process.argv[1]);const s=JSON.parse(require('node:fs').readFileSync(0,'utf8'));new Function('require','module','__dirname',s.body)(req,mod,require('node:path').dirname(process.argv[1]));const v=mod.exports.forecastCard(...s.args);if(v.type!=='flex'||!v.altText.includes('参考'))throw Error('カード不一致');console.log(v.altText)"
++ subprocess.run(['node','-e',fixture,str(p)],input=encode(dict(body=new,args=data)),text=True,check=True)
++ return p,old,new
++def restart():
++ service='gui/'+str(os.getuid())+'/com.thirdeye.line'
++ subprocess.run(['launchctl','kickstart','-k',service],check=True,timeout=25)
++ for _ in range(20):
++  time.sleep(1)
++  r=subprocess.run(['curl','--max-time','1','-s','-o','/dev/null','-w','%{http_code}','-X','POST','http://127.0.0.1:18746/line/webhook'],capture_output=True,text=True)
++  if r.stdout=='400':return
++ raise RuntimeError('LINE webhook 未復帰')
++def switch():
++ p,old,new=probe()
++ if old==new:return
++ backup=p.with_suffix('.cjs.pre-report-'+hashlib.sha256(old.encode()).hexdigest()[:12])
++ if not backup.exists():shutil.copy2(p,backup)
++ if p.read_text()!=old or backup.read_text()!=old:raise RuntimeError('並行変更で停止')
++ def replace(text):
++  with tempfile.NamedTemporaryFile(mode='w',dir=p.parent,delete=False) as f:
++   f.write(text)
++  os.chmod(f.name,stat.S_IMODE(p.stat().st_mode));os.replace(f.name,p)
++ replace(new)
++ try:restart()
++ except Exception:
++  if p.read_text()==new:replace(old);restart()
++  raise
++if __name__=='__main__':probe()
+diff --git a/render_line.py b/render_line.py
+new file mode 100644
+--- /dev/null
++++ b/render_line.py
+@@ -0,0 +1,19 @@
++from cards import *
++import sys
++def render(f,time):
++ k=f"{f['date']}-{f['venue']}-{f['race']}"
++ start=f['date']+'T'+time+':00+09:00'
++ cut=stamp(start)-dt.timedelta(minutes=15)
++ with sqlite3.connect((ROOT/'history.sqlite').as_uri()+'?mode=ro',uri=True,timeout=1) as db:
++  result=db.execute("SELECT body FROM log WHERE kind='予想' AND id=?",(k,)).fetchone()
++  if not result:
++   result=db.execute("SELECT body FROM log WHERE kind='候補' AND id LIKE ? ORDER BY id DESC LIMIT 1",(k+'@%',)).fetchone()
++  if result:
++   x=json.loads(result[0])
++   if x.get('at') and x['version']=='v3.3' and x['status'] in ('暫定','正式','見送り') and stamp(x['at'])<=cut<=dt.datetime.now(JST) and stamp(x['input']['race']['startsAt'])==stamp(start):
++    return prediction(x)
++ if not stamp(f['asOf'])<=stamp(f['at'])<=cut:raise ValueError('締切')
++ return prediction(dict(version='旧版',status='参考',at=f['at'],input=dict(race=dict(venue=f['venue'],race=f['race'],startsAt=start)),plan=dict(first=[f['axis']],second=f['second'],third=f['third']),bets=tickets(f),reason='v3.3の確定条件未充足。旧版の保存値。v3.3累計から除外。'))
++if __name__=='__main__':
++ f,time=json.load(sys.stdin)
++ print(encode(render(f,time)))
+diff --git a/activate.py b/activate.py
+new file mode 100644
+--- /dev/null
++++ b/activate.py
+@@ -0,0 +1,51 @@
++"""User-launched installation, for the logged-in Mac account only."""
++from runner import *
++import tempfile
++AGENT='local.thirdeye.reports33'
++DOMAIN=f'gui/{os.getuid()}'
++LABEL=DOMAIN+'/'+AGENT
++def launch(*args):
++ return subprocess.run(['launchctl',*args],capture_output=True,text=True)
++def check():
++ if os.getuid()==0:raise SystemExit('一般ユーザーで実行してください')
++ if not os.access(STATE/'line.sqlite',os.W_OK) or not os.access(Path.home()/'Library/LaunchAgents',os.W_OK):
++  raise SystemExit('常駐設定または既存LINEデータベースに書き込めません。変更なし。')
++ if launch('print',DOMAIN+'/com.thirdeye.line').returncode:raise SystemExit('既存LINEサービス未起動')
++ with sqlite3.connect((STATE/'line.sqlite').as_uri()+'?mode=ro',uri=True) as c:
++  if c.execute('select count(*) from owner where singleton=1').fetchone()[0]!=1:raise SystemExit('既存LINE管理者を確認できません')
++ subprocess.run(['node','-e',"require('./audit.cjs').verify()"],check=True)
++ subprocess.run([sys.executable,'test_reports.py'],check=True)
++ subprocess.run(['node','--test',*sorted(str(f) for f in ROOT.glob('test*.cjs'))],check=True,stdout=subprocess.DEVNULL)
++def install():
++ os.chdir(ROOT);check()
++ subprocess.run([sys.executable,'runner.py','--plist'],check=True)
++ path=Path.home()/'Library/LaunchAgents'/(AGENT+'.plist')
++ spec=(ROOT/path.name).read_bytes()
++ if path.exists() and path.read_bytes()!=spec:raise SystemExit('同名の別設定があります。上書きせず停止。')
++ if not path.exists():
++  with path.open('xb') as f:f.write(spec)
++  path.chmod(0o600)
++ if launch('print',LABEL).returncode:
++  task=launch('bootstrap',DOMAIN,str(path))
++  if task.returncode:raise SystemExit('常駐登録失敗 '+task.stderr)
++ if launch('print',LABEL).returncode:raise SystemExit('登録状態を確認できません')
++ from line_hook import switch
++ switch()
++ print('常駐を登録しました。既存管理者宛の確認カードを検査します。')
++ now=dt.datetime.now(JST)
++ msg=flex('THIRD EYE 接続確認',[bubble('接続確認',now.strftime('%Y/%m/%d %H:%M JST'),'レポート配信','テスト通知',[('対象','既存LINE管理者'),('集計','実購入と仮想を分離')],'予想・馬券購入の指示ではありません。')])
++ p=dict(id='te33:activation:'+str(now.date()),expires=int((now.timestamp()+300)*1000),msg=msg)
++ def status():
++  with sqlite3.connect((STATE/'line.sqlite').as_uri()+'?mode=ro',uri=True) as c:
++   row=c.execute('select state from events where id=?',(p['id']+':0',)).fetchone()
++   return row[0] if row else None
++ if status() is None:bridge('send',p)
++ for i in range(30):
++  state=status()
++  if state=='accepted':print('LINE API受理を確認。端末着信はLINEで確認してください。');break
++  if state!='pending':raise SystemExit('LINE状態 '+str(state))
++  time.sleep(1)
++ else:raise SystemExit('LINE受理待ち。再送は行いません。')
++ db=open_db()
++ put(db,'起動',now.isoformat(),dict(agent=LABEL,line=state))
++if __name__=='__main__':install()
+diff --git a/THIRD-EYE-Start.command b/THIRD-EYE-Start.command
+new file mode 100755
+--- /dev/null
++++ b/THIRD-EYE-Start.command
+@@ -0,0 +1,6 @@
++#!/bin/zsh
++set -eu
++umask 077
++cd -- "${0:A:h}"
++export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
++exec /opt/homebrew/bin/python3 activate.py
+diff --git a/test-live.cjs b/test-live.cjs
+new file mode 100644
+--- /dev/null
++++ b/test-live.cjs
+@@ -0,0 +1,18 @@
++const {test}=require('node:test'),a=require('node:assert/strict')
++const {className,menu}=require('./live.cjs')
++const {payout}=require('./bridge.cjs')
++test('JRA クラスと対象日',()=>{
++ a.equal(className('<div class="date_line"> 2歳 未勝利 本賞金'), '未勝利')
++ a.equal(className('<div class="date_line"> メイクデビュー 新馬 本賞金'), '新馬')
++ a.equal(className('<div class="date_line"> 障害未勝利 本賞金'), null)
++ a.deepEqual([...menu('pw01sde0106202605060120261220/2C',['20261220']).keys()],['202612200601'])
++})
++test('中山7R 同着2通りとナビの返還リンク',()=>{
++ const r={results:[10,11,4,5].map((number,i)=>({number,finish:Math.min(i+1,3)}))}
++ const html='<a>返還</a><table><tr><th>3連複</th><td>4-10-11</td><td>1,700円</td><td>5-10-11</td><td>890円</td></tr></table>'
++ a.deepEqual(payout(html,r).pay,{'4-10-11':1700,'5-10-11':890})
++ a.throws(()=>payout(html.replace('890円',''),r))
++})
++test('入線馬と払戻不一致は精算しない',()=>{
++ a.throws(()=>payout('3連複 1-2-4 1,000円',{results:[1,2,3].map(number=>({number,finish:number}))}))
++})
+diff --git a/README-report.md b/README-report.md
+--- a/README-report.md
++++ b/README-report.md
+@@ -11,3 +11,7 @@
+ - 公式結果の自動照会は発走後10分単位。返還・同着等は保留。個別確認用 incoming/result-同一キー.json に id（年月日8桁＋場2桁＋R2桁）、confirmed=true、url、at、pay（昇順の馬番をハイフン連結したキーに100円払戻額）、refunds（返還対象キーの配列）。終了時刻は incoming/end-YYYY-MM-DD.json の end に公式終了確認時刻を記録。終了確認がない日報は送信しない。
+ - history.sqlite は追記専用。旧版照合、正式と暫定、実購入、研究モデルを区別。比較は comparison.json、条件別集計は analysis.json。最大累積損失はピークからの下落額。標本が少ない場合、将来の未使用期間で検証できない場合、単一高配当に大きく依存する場合は変更を保留。配点変更は別承認。
+ - google sheets 同期は定期タスクがMacの出力にアクセスできる場合に限る。カードのプレビューは架空例。表示用の分析シートURLは本番の専用シートに設定する。
++
++## 2026-12-20 追加変更
++初回だけ Mac のプロジェクト直下の THIRD-EYE-Start.command をログイン中の本人が実行する。管理者権限は使わない。設定先は本人の Library/LaunchAgents。既存のLINE送信サービスの予想カード関数に限定して呼び出しを追記し、事前に隣へ .pre-report- から始まる識別子を付けて原本を保管。再起動後に webhook の応答を確認し、失敗時は元に戻す。管理者へのテスト通知は当日1つ。同日再実行では既存の状態を照合。登録済みの管理者以外には送信しない。自動送信の有効化には本人の実行と受理確認が必要。
++予想は締切まで最大14分の準備区間で騎手成績を収集、直前70秒間のJRA再取得と対象サイトの掲載照合を行う。5サイトすべての値の自動抽出は未完。既存の事前選定は暫定、研究候補は別記録。v3.3の条件を確認できない際は旧版参考カードを明示する。配信IDは既存と共用。結果は同着の複数組に対応。公式終了時刻がない場合は対象各場12Rの最終結果確認時刻から1時間であることを明記。旧版収支は別シート。正本と異なる動作を本番確認済みにしない。
