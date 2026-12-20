@@ -1,0 +1,499 @@
+--- /dev/null
++++ b/bridge.cjs
+@@ -0,0 +1,102 @@
++'use strict'
++const fs=require('node:fs'),path=require('node:path'),home=require('node:os').homedir()
++const {assess}=require('./predict.cjs'),{ok,time}=require('./engine.cjs')
++const {inspect}=require('./dispersion.cjs')
++function model(x,report,m){
++ const rows=report.rows.map(h=>{
++  const j=h.jockeyPoints
++  const other=[h.components.oddsPoints,h.components.excess,h.components.gap,h.components.weight]
++  const disabled=x.race.className==='新馬'&&h.components.experience==='未経験'
++  const terms=disabled?other.slice(0,2):other
++  const total=terms.every(Number.isFinite)&&(m===0||Number.isFinite(j))&&
++   !x.race.horses.find(a=>a.number===h.number).conflicts?.length?
++   terms.reduce((a,b)=>a+b)+(m?j*m/report.multiplier:0):null
++  return {...h,total}
++ })
++ // A separate research calculation uses only approved numeric terms.
++ if(rows.length<5||rows.some(h=>h.total==null)||!report.observedType||report.eligibility.rate!==0)return null
++ const ranked=[...rows].sort((a,b)=>b.total-a.total)
++ if(ranked.some((h,i)=>i&&ranked[i-1].total===h.total))return null
++ const info=inspect(rows,true,report.version.limits)
++ const fav=ranked.filter(h=>h.popularity<=({'1強':1,'2強':2,'3強':3,'上位拮抗':5,'混戦':rows.length}[report.observedType]))
++ const pool=ranked.filter((h,i)=>fav.includes(h)||h.popularity>i+1||info.axes.includes(h.number)).slice(0,10)
++ const ordered=[]
++ for(let i=0;i<pool.length;i++)for(let j=i+1;j<pool.length;j++)for(let k=j+1;k<pool.length;k++){
++  const set=[pool[i],pool[j],pool[k]]
++  if(info.axes.every(a=>set.some(h=>h.number===a))&&set.filter(h=>fav.includes(h)).length>=Math.min(2,fav.length))
++   ordered.push(set.map(h=>h.number))
++ }
++ const r=inspect(rows,true,report.version.limits,ordered)
++ return {bets:r.tickets.map(t=>t.key.replaceAll(',','-')),extra:ordered.slice(r.cap).map(a=>a.sort((a,b)=>a-b).join('-')),grade:r.grade,market:r.market[0],axes:r.axes,rows}
++}
++function evaluate(x){
++ const r=x.race,report=assess(x,x.raceDate,r.venue+r.race+'R')
++ const out={version:'v3.3',input:x,report,status:'生成失敗',at:new Date().toISOString(),mult:report.multiplier?report.multiplier+'倍':null,reason:report.why.join('・'),bets:null}
++ if(report.eligibility.status==='見送り')return {...out,status:'見送り',bets:[]}
++ if(report.eligibility.status!=='予想実行')return out
++ const alt={}
++ for(const [name,n] of [['1倍',1],['2倍',2],['加点なし',0]]){
++  const a=model(x,report,n)
++  if(a)alt[name]=a
++ }
++ out.research=alt
++ if(report.prediction){
++  out.status='暫定';out.plan=x.plan;out.bets=report.prediction.tickets.map(t=>t.key.replaceAll(',','-'))
++  out.reason='事前選定・上限未検証。部分点を利用。'
++ }else if(alt[out.mult]){
++  const a=alt[out.mult]
++  return {...out,...a,version:'v3.3-検証',status:a.bets.length?'暫定':'見送り',ordered:true,alternates:Object.fromEntries(Object.entries(alt).map(([k,v])=>[k,v.bets])),reason:'検証用。距離・近走の順位加点なし。'}
++ }
++ return out
++}
++const base=()=>{const p=path.join(home,'AI-Workspace/THIRD-EYE');const dirs=fs.readdirSync(p).filter(d=>d.startsWith('isolated-v051.'));ok(dirs.length===1,'LINEパス');return require(path.join(p,dirs[0],'te_v051_c11/prediction_candidate/weekend-report.cjs'))}
++function payout(html,result){
++ const clean=s=>s.replace(/<[^>]+>/g,' ').normalize('NFKC').replace(/\s+/g,' ').trim()
++ ok(!/返還|特払|同着/.test(clean(html).replace(/返還馬なし/g,'')),'要個別精算')
++ const top=result.results.filter(a=>a.finish&&a.finish<=3).map(a=>a.number).sort((a,b)=>a-b)
++ ok(top.length===3,'入着数')
++ for(const [row] of html.matchAll(/<tr\b[^>]*>[\s\S]*?<\/tr>/gi)){
++  const str=clean(row).replace(/3\s*連\s*複/,'3連複')
++  const m=str.match(/3連複\s+(\d+)\D+?(\d+)\D+?(\d+)\s+([\d,]+)\s*円/)
++  if(m&&m.slice(1,4).map(Number).sort((a,b)=>a-b).join('-')===top.join('-')&&+m[4].replaceAll(',','')>0)
++   return {pay:{[top.join('-')]:Number(m[4].replaceAll(',',''))},refunds:[],url:result.source,at:result.confirmedAt}
++ }
++ throw Error('3連複払戻未確認')
++}
++async function main(op,x){
++ if(op==='evaluate')return evaluate(x)
++ if(op==='send'){
++  ok(x.msg.type==='flex'&&x.id.startsWith('te33:'),'カード')
++  const forecast=x.id.startsWith('te33:予想')
++  const id=forecast?'forecast-'+x.id.slice('te33:予想'.length):x.id
++  const file=path.join(home,'Library/Application Support/THIRD EYE LINE/line.sqlite')
++  ok(Date.now()<x.expires,'配信期限')
++  base().enqueue(file,id,[x.msg],forecast?'race-forecast':'te33-report',x.expires)
++  const db=new (require('node:sqlite').DatabaseSync)(file,{readOnly:true})
++  try{
++   const event=db.prepare('SELECT message FROM events WHERE id=?').get(id+':0')
++   ok(event?.message&&JSON.stringify(JSON.parse(event.message).messages)===JSON.stringify([x.msg]),'既存配信との重複・入列未確認')
++  }finally{db.close()}
++  return true
++ }
++ if(op==='poll'){
++  const links=await base().findResultLinks([x.day.replaceAll('-','')])
++  const out={}
++  for(const key of x.ids){
++   if(!links.has(key))continue
++   try{
++    const url=new URL('https://www.jra.go.jp/JRADB/accessS.html?CNAME='+encodeURIComponent(links.get(key)))
++    const res=await fetch(url,{redirect:'error',signal:AbortSignal.timeout(10000)})
++    ok(res.ok,'HTTP')
++    const html=new TextDecoder('shift_jis').decode(await res.arrayBuffer())
++    const result=require('./parsers.cjs').result(html,url,new Date().toISOString())
++    ok(result.id===key,'レース不一致')
++    out[key]=payout(html,result)
++   }catch(e){out[key]={error:e.message}}
++  }
++  return out
++ }
++ throw Error('operation')
++}
++module.exports={model,evaluate,payout}
++if(require.main===module)main(process.argv[2],JSON.parse(fs.readFileSync(0,'utf8'))).then(v=>console.log(JSON.stringify(v))).catch(e=>{console.error(e.message);process.exitCode=1})
+--- /dev/null
++++ b/cards.py
+@@ -0,0 +1,61 @@
++from ledger import *
++from html import escape
++DASH='https://docs.google.com/spreadsheets/'
++navy='#10223A';muted='#586C80';green='#08775F';red='#B13D36';mint='#79F0C7'
++def txt(t,size='sm',color=navy,b=False,**kw):
++ return dict(type='text',text=str(t),size=size,color=color,weight='bold' if b else 'regular',wrap=True,**kw)
++def box(items,layout='vertical',**kw):return dict(type='box',layout=layout,contents=items,**kw)
++def money(n):return '未精算' if n is None else f'{n:+,} 円'
++def pct(n):return '—' if n is None else f'{n:.1%}'
++def bubble(title,date,head,main,items,note,accent=green):
++ header=box([txt('THIRD EYE    /    '+title,'xs',mint,True),txt(date,'sm','#FFFFFF',True)],backgroundColor=navy,paddingAll='18px',spacing='sm')
++ body=box([txt(head,'xs',muted,True),txt(main,'xxl',accent,True),dict(type='separator',color='#DAE3EB')]+[box([txt(a,'sm',muted,flex=4),txt(b,'sm',navy,True,align='end',flex=6)],'horizontal') for a,b in items]+[txt(note,'xs',muted)],spacing='md',paddingAll='18px')
++ footer=box([dict(type='button',action=dict(type='uri',label='分析シートを開く',uri=DASH),style='primary',height='sm',color=navy)],paddingAll='12px')
++ return dict(type='bubble',size='mega',header=header,body=body,footer=footer)
++def flex(title,pages):
++ assert 1<=len(pages)<=12
++ for p in pages:
++  if len(encode(p).encode())>30000:raise ValueError('bubble')
++ c=pages[0] if len(pages)==1 else dict(type='carousel',contents=pages)
++ if len(encode(c).encode())>50000:raise ValueError('carousel')
++ return dict(type='flex',altText=title[:400],contents=c)
++def prediction(x):
++ r=x['input']['race'];n=len(x.get('bets') or []);p=x.get('plan',{})
++ tag=r['venue']+str(r['race'])+'R';date=stamp(r['startsAt']).strftime('%m/%d  %H:%M 発走')
++ lines=[('予想保存',stamp(x['at']).strftime('%H:%M:%S JST')),('軸 / 市場',str(x.get('grade') or '保留')+' / '+str(x.get('market') or '保留')),('騎手倍率',x.get('mult') or '未確認')]
++ for i,k in enumerate(['first','second','third']):
++  if p.get(k):lines.append((str(i+1)+'列目',' · '.join(map(str,p[k]))))
++ lines.append((f'{n}点 × 500円',f'{500*n:,} 円' if n else '購入対象外'))
++ pages=[bubble('予想  '+x['version'],tag+'   '+date,'3連複   /   '+x['status'],'軸  '+' · '.join(map(str,p['first'])) if p.get('first') else x['status'],lines,x.get('reason') or '仮想購入のみ。右に全組合せ。',navy)]
++ for i in range(0,n,10):
++  pages.append(bubble('買い目',tag+'   '+date,'仮想購入  /  1点500円',f'{i+1} – {min(i+10,n)} 点',[(str(j+1),t) for j,t in enumerate(x['bets'][i:i+10],i)],'馬番は昇順'))
++ return flex(tag+' '+x['status']+f' 3連複 {n}点',pages)
++def result_card(r,res,today):
++ return flex(r['id']+' '+r['outcome'],[bubble('結果',r['id']+'R  '+stamp(res['at']).strftime('%H:%M 確認'),r['outcome'],money(r['net']),[('3連複',' / '.join(res['pay']) or '返還'),('有効投資',f"{r['cost']:,} 円"),('払戻',f"{r['income']:,} 円"),('返還',f"{r['refund']:,} 円"),('本日累計',money(today['net']))],'仮想収支  /  '+r['version'],red if r['net']<0 else green)])
++def rollup(title,date,data,total):
++ pages=[]
++ for label,rows_ in [(title,data),('累計',total)]:
++  s=stats(rows_);n=s['count']
++  lines=[('回収率',pct(s['roi'])),('的中 / 精算',f"{s['hits']} / {n} R"),('有効投資',f"{s['cost']:,} 円" if n else '—'),('払戻',f"{s['income']:,} 円" if n else '—'),('未精算',str(s['pending'])+' R'),('見送り / 失敗',f"{s['skipped']} / {s['failed']} R")]
++  pages.append(bubble(label,date,'仮想収支  /  精算済みのみ',money(s['net']),lines,'1点500円  ·  旧版と実購入を除外',red if (s['net'] or 0)<0 else green))
++ if title!='日次':
++  g=sorted([(v['roi'],v['count'],k) for c,k,v in groups(data) if c in ('venue','cls','grade','market') and v['count']>=30])
++  lines=[('条件 '+k,f'{pct(roi)}  /  {n}R') for roi,n,k in (g[:2]+g[-2:] if len(g)>4 else g)]
++  pages.append(bubble('検証',date,'改善判断','比較継続' if g else '標本不足',lines or [('目安','条件別30Rから')],'配点の自動変更なし。100R以降は高配当除外と別期間も確認。',navy))
++ return flex(title+' '+date+' '+money(stats(data)['net']),pages)
++def preview():
++ x=dict(input=dict(race=dict(venue='中山',race=11,startsAt='2026-12-20T15:30:00+09:00')),at='2026-12-20T15:15:00+09:00',grade='S',market='D',version='v3.3',status='暫定',mult='1倍',plan=dict(first=[8],second=[3,12],third=[3,5,7,9,12,14]),bets=tickets(dict(axis=8,second=[3,12],third=[3,5,7,9,12,14],count=9)),reason='例示用  /  実際の予想ではありません')
++ res=dict(at='2026-12-20T15:40:00+09:00',pay={'3-8-14':2460})
++ r=dict(id='中山11',version='v3.3',status='暫定',outcome='的中',**settle(x['bets'],res))
++ samples=[prediction(x),result_card(r,res,stats([r])),rollup('日次','12/20  17:30 JST',[r],[r])]
++ (ROOT/'sample-flex.json').write_text(encode(samples))
++ def html(el):
++  if el['type']=='separator':return '<hr>'
++  if el['type']=='button':return '<a href="'+DASH+'">分析シートを開く</a>'
++  if el['type']=='text':return '<div style="flex:%s;color:%s;font-weight:%s;text-align:%s;font-size:%spx">%s</div>'%(el.get('flex','auto'),el['color'],700 if el['weight']=='bold' else 400,el.get('align','left'),dict(xs=12,sm=14,xxl=28)[el['size']],escape(el['text']))
++  return '<div style="display:flex;gap:10px;flex-direction:%s;padding:%s;background:%s">%s</div>'%('row' if el['layout']=='horizontal' else 'column',el.get('paddingAll',0),el.get('backgroundColor','white'),''.join(map(html,el['contents'])))
++ doc='<meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>THIRD EYE</title><style>body{background:#e7eef5;color:#10223a;font:14px system-ui;margin:30px auto;max-width:1060px}main{display:flex;justify-content:center;align-items:start;gap:18px;flex-wrap:wrap}article{border-radius:18px;overflow:hidden;width:330px;box-shadow:0 8px 24px #15294115}h2{text-align:center;font-size:16px}hr{width:100%;border:0;border-top:1px solid #dae3eb}a{background:#10223a;color:white;text-decoration:none;padding:12px;border-radius:8px;text-align:center}</style><h2>THIRD EYE　カード表示例 ｜ 架空データ</h2><main>'
++ for s in samples:
++  c=s['contents'];b=c.get('contents',[c])[0];doc+='<article>'+''.join(html(b[k]) for k in ['header','body','footer'])+'</article>'
++ (ROOT/'LINE-preview.html').write_text(doc+'</main>')
++if __name__=='__main__':preview()
+--- /dev/null
++++ b/ledger.py
+@@ -0,0 +1,159 @@
++"""JST immutable race ledger. No wagering or payment endpoint."""
++import sqlite3,json,itertools,datetime as dt,statistics,os,hashlib
++from pathlib import Path
++ROOT=Path(__file__).resolve().parent
++STATE=Path.home()/'Library/Application Support/THIRD EYE LINE'
++JST=dt.timezone(dt.timedelta(hours=9))
++def stamp(s):
++ t=dt.datetime.fromisoformat(s)
++ if not t.tzinfo: raise ValueError('timezone')
++ return t.astimezone(JST)
++def encode(x):return json.dumps(x,ensure_ascii=False,sort_keys=True,separators=(',',':'))
++def open_db(file=ROOT/'history.sqlite'):
++ os.umask(0o077)
++ db=sqlite3.connect(file)
++ db.executescript('''
++ PRAGMA busy_timeout=4000;
++ CREATE TABLE IF NOT EXISTS log(kind TEXT,id TEXT,body TEXT,sha TEXT,at TEXT DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(kind,id));
++ CREATE TRIGGER IF NOT EXISTS sealed BEFORE UPDATE ON log BEGIN SELECT RAISE(ABORT,'sealed'); END;
++ CREATE TRIGGER IF NOT EXISTS kept BEFORE DELETE ON log BEGIN SELECT RAISE(ABORT,'sealed'); END;
++ ''')
++ return db
++def put(db,kind,k,x):
++ body=encode(x);sha=hashlib.sha256(body.encode()).hexdigest()
++ with db:
++  if not db.execute('INSERT OR IGNORE INTO log(kind,id,body,sha) VALUES(?,?,?,?)',(kind,k,body,sha)).rowcount:
++   if db.execute('SELECT sha FROM log WHERE kind=? AND id=?',(kind,k)).fetchone()[0]!=sha:raise ValueError('固定後の差異 '+k)
++def records(db,kind):return {k:json.loads(b) for k,b in db.execute('SELECT id,body FROM log WHERE kind=?',(kind,))}
++def trio(a):
++ if len(a)!=3 or len(set(a))!=3 or not all(type(x)==int and 1<=x<=18 for x in a):raise ValueError('馬番')
++ return '-'.join(map(str,sorted(a)))
++def tickets(f):
++ keys=list(dict.fromkeys(trio(a) for a in itertools.product([f['axis']],f['second'],f['third']) if len(set(a))==3))
++ if len(keys)!=f['count'] or not keys:raise ValueError('点数')
++ return keys
++def archive(db,root=STATE):
++ now=dt.datetime.now(JST)
++ for p in sorted((root/'races').glob('????-??-??-*-*.json')):
++  x=json.loads(p.read_text());r=x['race'];key=p.stem
++  if key!='%s-%s-%s'%(x['raceDate'],r['venue'],r['race']):continue
++  cut=stamp(r['startsAt'])-dt.timedelta(minutes=15)
++  if cut>now:continue
++  q=root/'forecasts'/p.name
++  f=json.loads(q.read_text()) if q.exists() else None
++  try:
++   if not f or (f['date'],f['venue'],f['race'])!=(x['raceDate'],r['venue'],r['race']) or not stamp(f['asOf'])<=stamp(f['at'])<=cut:raise ValueError()
++   keys=tickets(f)
++  except (KeyError,ValueError,TypeError):keys=None
++  if key not in records_cache(db,'旧版'):
++   put(db,'旧版',key,dict(input=x,forecast=f,bets=keys,version='旧版',status='保存済' if keys else '条件不足'))
++ for p in (root/'reports').glob('weekend-????????.json'):
++  for r in json.loads(p.read_text()).get('rows',[]):
++   fin=(r.get('forecast') or {}).get('finishers')
++   if fin and len(fin)==3:
++    k='%s-%s-%s'%(r['date'],r['venue'],r['race'])
++    put(db,'着順',k,dict(win=trio(fin),url=r['source'],name=r.get('name')))
++def records_cache(db,kind):return {r[0] for r in db.execute('select id from log where kind=?',(kind,))}
++def freeze(db,x):
++ r=x['input']['race'];day=x['input']['raceDate'];k=f"{day}-{r['venue']}-{r['race']}"
++ cut=stamp(r['startsAt'])-dt.timedelta(minutes=15)
++ if not stamp(x['input']['asOf'])<=stamp(x['at'])<=cut or stamp(x['at']).date()!=cut.date():raise ValueError('締切')
++ if x['status'] not in ['正式','暫定','見送り','生成失敗']:raise ValueError('区分')
++ if x['status'] in ['正式','暫定']:
++  if not x.get('bets'):raise ValueError('買い目')
++  for a in x['bets']:
++   if trio(list(map(int,a.split('-'))))!=a:raise ValueError('組順')
++  if len(set(x['bets']))!=len(x['bets']):raise ValueError('重複')
++ elif x.get('bets'):raise ValueError('判定矛盾')
++ put(db,'予想',k,x)
++def settle(keys,res):
++ if not keys or not res:return None
++ refunds=set(res.get('refunds',[]))
++ for key in [*keys,*refunds,*res['pay']]:
++  if trio(list(map(int,key.split('-'))))!=key:raise ValueError('精算馬番')
++ if len(keys)!=len(set(keys)) or refunds.intersection(res['pay']):raise ValueError('重複・返還不整合')
++ active=set(keys)-refunds
++ pay=res['pay']
++ if not pay and not set(keys)<=refunds:raise ValueError('払戻不明')
++ if any(type(v)!=int or v<=0 for v in pay.values()):raise ValueError('払戻単位')
++ cost=len(active)*500;income=sum(pay.get(t,0)*5 for t in active)
++ pool=set(int(i) for t in active for i in t.split('-'))
++ common=set.intersection(*(set(map(int,t.split('-'))) for t in active)) if active else set()
++ reason='全返還' if not cost else '的中トリガミ' if 0<income<cost else '的中' if income else '軸候補着外' if common and all(not common<=set(map(int,t.split('-'))) for t in pay) else '組合せ漏れ' if any(set(map(int,t.split('-')))<=pool for t in pay) else '相手漏れ'
++ return dict(cost=cost,income=income,net=income-cost,hit=int(income>0),refund=(len(keys)-len(active))*500,reason=reason)
++def variants(x):
++ base=x.get('bets');yield '基準',base
++ if not base:return
++ for m in ['1倍','2倍','加点なし']:
++  if m==x.get('mult'):yield m,base
++  elif m in x.get('alternates',{}):yield m,x['alternates'][m]
++ if x.get('ordered'):
++  yield '半分',base[:(len(base)+1)//2]
++  pool=list(dict.fromkeys(base+x.get('extra',[])))
++  if len(pool)>=2*len(base):yield '倍点数',pool[:2*len(base)]
++ if x.get('grade'):yield '軸C除外',[] if x['grade']=='C' else base
++ if x.get('market'):yield '市場E除外',[] if x['market']=='E' else base
++def rows(db):
++ out=[];res=records(db,'精算');actual=records(db,'実購入');finish=records(db,'着順')
++ for kind in ['旧版','予想']:
++  for k,x in records(db,kind).items():
++   r=x['input']['race'];d=k[:10];f=finish.get(k,{})
++   for model,keys in list(variants(x))+([('実購入',actual[k])] if k in actual and kind=='予想' else []):
++    if kind=='旧版' and model!='基準':continue
++    s=settle(keys,res.get(k));win=f.get('win','')
++    status=x['status'] if model=='基準' else '見送り' if keys==[] else '確認済'
++    out.append(dict(day=d,id=k,venue=r['venue'],race=r['race'],surface=r.get('surface'),distance=r.get('distance'),cls=r.get('className') or f.get('name'),mult=x.get('mult'),grade=x.get('grade'),market=x.get('market'),n=len(keys) if keys!=None else None,version=x['version'],model=('検証・'+model if x['version']=='v3.3-検証' else model),status=status,at=x.get('at') or (x.get('forecast') or {}).get('at'),start=r['startsAt'],outcome=s['reason'] if s else ('的中・払戻未確認' if win in keys else '着外・返還未確認') if win and keys else '未精算' if keys else status,**(s or {})))
++ return sorted(out,key=lambda z:(z['start'],z['model']))
++def stats(data):
++ v=[r for r in data if r.get('cost')]
++ n=len(v);c=sum(r['cost'] for r in v);p=sum(r['income'] for r in v)
++ peak=dd=cur=run=longest=0
++ for r in v:
++  cur+=r['net'];peak=max(peak,cur);dd=max(dd,peak-cur);run=0 if r['hit'] else run+1;longest=max(longest,run)
++ best=max(v,key=lambda r:r['income']) if v else None
++ rates=[r['income']/r['cost'] for r in v]
++ return dict(count=n,hits=sum(r['hit'] for r in v),cost=c,income=p,net=p-c if c else None,roi=p/c if c else None,drawdown=dd,streak=longest,equalBudgetROI=statistics.mean(rates) if n else None,withoutMax=(p-best['income'])/(c-best['cost']) if n>1 else None,pending=sum(1 for r in data if r.get('n') and 'cost' not in r),failed=sum(r['status']=='生成失敗' for r in data),skipped=sum(r['status']=='見送り' for r in data))
++def groups(data):
++ for col in 'venue surface distance cls mult grade market n version model status month year'.split():
++  g={}
++  for r in data:
++   key=r['day'][:7 if col=='month' else 4] if col in ('month','year') else r.get(col)
++   if key!=None:g.setdefault(str(key),[]).append(r)
++  for k,v in g.items():yield [col,k,stats(v)]
++def export(db):
++ data=rows(db);main=[r for r in data if r['model']=='基準' and r['version']=='v3.3']
++ for name,obj in [('archive',data),('analysis',list(groups(main)))]:
++  f=ROOT/(name+'.json');tmp=f.with_suffix('.pending');tmp.write_text(encode(obj));tmp.replace(f)
++ print(len(data),len(main))
++if __name__=='__main__':
++ db=open_db();archive(db);export(db)
++
++def comparisons(data):
++ import random
++ out={}
++ for version in sorted({r['version'] for r in data if r['version']!='旧版'}):
++  filtered=[r for r in data if r['version']==version and r['model']!='実購入']
++  filtered=[dict(r,model=r['model'].removeprefix('検証・')) for r in filtered]
++  models={m:{r['id']:r for r in filtered if r['model']==m and ('cost' in r or r['status']=='見送り')} for m in {r['model'] for r in filtered}}
++  for m,cases in models.items():
++   base=models.get('基準',{});ids=[i for i in base if i in cases]
++   if not ids:continue
++   pair=[cases[i] for i in ids];ref=[base[i] for i in ids]
++   s=stats(pair);n=s['count'];days=sorted({r['day'] for r in pair})
++   boundary=days[int(.8*len(days))] if len(days)>=5 else None
++   s.update(matched=len(ids),baseline=stats(ref),stage='標本不足' if n<30 else '傾向確認' if n<100 else '改善候補' if n<300 else '正式変更検討')
++   if boundary:
++    s['validationFrom']=boundary
++    s['prior']=stats([r for r in pair if r['day']<boundary])
++    s['holdout']=stats([r for r in pair if r['day']>=boundary])
++   if n>=30 and len(days)>=5:
++    rng=random.Random(33)
++    byday=[stats([r for r in pair if r['day']==d]) for d in days]
++    vals=[]
++    for _ in range(1000):
++     batch=rng.choices(byday,k=len(days));cost=sum(r['cost'] for r in batch)
++     if cost:vals.append(sum(r['income'] for r in batch)/cost)
++    if len(vals)>100:
++     vals.sort();s['dayBootstrap95']=[vals[int(.025*len(vals))],vals[int(.975*len(vals))]]
++   out[version+'/'+m]=s
++ return out
+--- /dev/null
++++ b/runner.py
+@@ -0,0 +1,106 @@
++from cards import *
++import subprocess,sys,time,plistlib,shutil,fcntl
++def bridge(op,x):
++ p=subprocess.run(['node',str(ROOT/'bridge.cjs'),op],input=encode(x),capture_output=True,text=True,timeout=150)
++ if p.returncode:raise ValueError(p.stderr[-250:])
++ return json.loads(p.stdout)
++def jraid(x):
++ r=x['input']['race'];v='札幌 函館 福島 新潟 東京 中山 中京 京都 阪神 小倉'.split().index(r['venue'])+1
++ return x['input']['raceDate'].replace('-','')+f"{v:02}{r['race']:02}"
++def queue(db,id,msg,end):
++ if id not in records_cache(db,'カード'):put(db,'カード',id,dict(id='te33:'+id,msg=msg,expires=int(end.timestamp()*1000)))
++def deliver(db,now):
++ for id,p in records(db,'カード').items():
++  if id in records_cache(db,'入列') or p['expires']<=now.timestamp()*1000:continue
++  if bridge('send',p):put(db,'入列',id,{'at':now.isoformat()})
++def period(now,unit):
++ d=now.date();end=d-dt.timedelta(days=1)
++ if unit=='週次':start=d-dt.timedelta(days=7)
++ elif unit=='月次':start=end.replace(day=1)
++ else:start=end.replace(month=end.month-2,day=1)
++ return str(start),str(end)
++def digest(db,now):
++ data=rows(db);today=str(now.date());day=lambda r:r['day']==today
++ main=[r for r in data if r['version']=='v3.3' and r['model']=='基準']
++ for r in filter(day,main):
++  if 'cost' in r:
++   res=records(db,'精算')[r['id']]
++   queue(db,'結果'+r['id'],result_card(r,res,stats(list(filter(day,main)))),now+dt.timedelta(hours=3))
++ ends=records(db,'終了')
++ if today in ends and now>=stamp(ends[today])+dt.timedelta(hours=1):
++  queue(db,'日次'+today,rollup('日次',now.strftime('%Y/%m/%d  %H:%M JST'),list(filter(day,main)),main),now+dt.timedelta(hours=10))
++ if now.hour>=9:
++  for unit,due in [('週次',now.weekday()==0),('月次',now.day==1),('四半期',now.day==1 and now.month in (1,4,7,10))]:
++   if not due:continue
++   start,end=period(now,unit)
++   queue(db,unit+end,rollup(unit,start+' ～ '+end,[r for r in main if start<=r['day']<=end],[r for r in main if r['day']<=end]),now+dt.timedelta(hours=12))
++def sync(db,now):
++ inputs=ROOT/'incoming';inputs.mkdir(exist_ok=True)
++ local={p.stem:p for p in inputs.glob('*.json')}
++ for p in (STATE/'races').glob(str(now.date())+'-*.json'):
++  if p.stem not in local and 'expectedNumbers' in json.loads(p.read_text()):local[p.stem]=p
++ for p in sorted(local.values()):
++  x=json.loads(p.read_text());k=p.stem
++  if k.startswith('end-'):
++   if stamp(x['end'])<=now and str(stamp(x['end']).date())==k[4:]:put(db,'終了',k[4:],x['end'])
++   continue
++  if k.startswith('actual-'):
++   keys=[trio(a) for a in x['tickets']]
++   if len(keys)==len(set(keys)) and x['unit']==500 and x['confirmed'] is True:put(db,'実購入',k[7:],keys)
++   continue
++  if k.startswith('result-'):
++   race_id=k[7:]
++   x0=records(db,'予想').get(race_id) or records(db,'旧版').get(race_id)
++   if not x0 or x.get('id')!=jraid(x0):raise ValueError('精算対象不一致')
++   if x['url'].startswith('https://www.jra.go.jp/') and stamp(x0['input']['race']['startsAt'])<stamp(x['at'])<=now and x['confirmed'] is True:
++    settle(list(x['pay']) or x['refunds'],x);put(db,'精算',k[7:],x)
++   continue
++  if k in records_cache(db,'予想'):continue
++  r=x['race'];cut=stamp(r['startsAt'])-dt.timedelta(minutes=15)
++  if k!=f"{x['raceDate']}-{r['venue']}-{r['race']}":raise ValueError('開催キー')
++  if cut-dt.timedelta(seconds=70)<=now<cut:
++   v=bridge('evaluate',x)
++   if stamp(v['at'])<=cut:put(db,'候補',k+'@'+v['at'],v)
++  if now>=cut:
++   snapshots=[v for id,v in records(db,'候補').items() if id.startswith(k+'@')]
++   if snapshots:
++    v=max(snapshots,key=lambda z:z['at'])
++    if stamp(v['input']['race']['startsAt'])!=stamp(r['startsAt']):continue
++    first=min(snapshots,key=lambda z:z['at'])
++    v['changes']={q:[first.get(q),v.get(q)] for q in ['bets','plan','mult','grade','market','status'] if first.get(q)!=v.get(q)}
++    freeze(db,v)
++    if now<stamp(r['startsAt']) and v['version']=='v3.3':queue(db,'予想'+k,prediction(v),stamp(r['startsAt']))
++   else:put(db,'予想',k,dict(input=x,at=None,version='v3.3',status='生成失敗',bets=None,reason='締切前保存なし'))
++def poll(db,now):
++ due={}
++ for k,x in records(db,'予想').items():
++  if k in records_cache(db,'精算') or not x.get('bets'):continue
++  start=stamp(x['input']['race']['startsAt'])
++  if not start<now<start+dt.timedelta(days=2):continue
++  slot=k+':'+str(int((now-start).total_seconds()//600))
++  if slot in records_cache(db,'照会'):continue
++  put(db,'照会',slot,now.isoformat());due.setdefault(k[:10],{})[jraid(x)]=k
++ for d,ids in due.items():
++  for id,res in bridge('poll',dict(day=d,ids=list(ids))).items():
++   if 'pay' in res:put(db,'精算',ids[id],res)
++def upload(db):
++ data=rows(db);keys='day id venue surface distance cls mult grade market n version model status at start outcome cost income net hit refund'.split()
++ def table(old):
++  return [[r.get(k) for k in keys]+[r['day'][:7],r['day'][:4]] for r in data if (r['version']=='旧版')==old]
++ payload={'記録':table(False),'旧版照合':table(True)}
++ (ROOT/'comparison.json').write_text(encode(comparisons(data)))
++ (ROOT/'sheets.json').write_text(encode(payload))
++def once(live=False):
++ now=dt.datetime.now(JST);db=open_db()
++ with (ROOT/'worker.lock').open('w') as lock:
++  fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
++  for fn in [lambda:archive(db),lambda:sync(db,now),lambda:poll(db,now),lambda:digest(db,now),lambda:export(db),lambda:upload(db)] + ([lambda:deliver(db,now)] if live else []):
++   try:fn()
++   except Exception as e:
++    put(db,'エラー',dt.datetime.now(JST).isoformat(),str(e)[:260]);print(str(e)[:260],file=sys.stderr)
++ db.close()
++if __name__=='__main__':
++ if '--plist' in sys.argv:
++  spec=dict(Label='local.thirdeye.reports33',ProgramArguments=[sys.executable,str(ROOT/'runner.py'),'--live'],RunAtLoad=True,StartInterval=30,WorkingDirectory=str(ROOT),EnvironmentVariables=dict(PATH='/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin'),StandardErrorPath=str(ROOT/'worker.log'))
++  (ROOT/'local.thirdeye.reports33.plist').write_bytes(plistlib.dumps(spec))
++ else:once('--live' in sys.argv)
+--- /dev/null
++++ b/test_reports.py
+@@ -0,0 +1,40 @@
++from runner import *
++import unittest,tempfile
++from unittest.mock import patch
++class Tests(unittest.TestCase):
++ def setUp(self):
++  self.db=open_db(':memory:');self.k='2026-12-20-中山-11'
++  self.x=dict(input=dict(asOf='2026-12-20T15:14:59+09:00',raceDate='2026-12-20',race=dict(venue='中山',race=11,startsAt='2026-12-20T15:30:00+09:00')),status='暫定',version='v3.3',at='2026-12-20T15:15:00+09:00',bets=['1-2-3','1-2-4'],extra=['1-3-4','2-3-4'],ordered=True,grade='C',market='D',mult='2倍',alternates={'1倍':['1-3-4'],'加点なし':['1-2-3']})
++  self.res=dict(pay={'1-2-3':120},at='2026-12-20T15:40:00+09:00')
++ def test_freeze(self):
++  freeze(self.db,self.x);freeze(self.db,self.x)
++  with self.assertRaises(ValueError):freeze(self.db,dict(self.x,bets=['2-3-4']))
++  with self.assertRaises(ValueError):freeze(self.db,dict(self.x,at='2026-12-20T15:15:01+09:00'))
++ def test_models(self):
++  freeze(self.db,self.x);self.assertEqual(len(rows(self.db)),8)
++  put(self.db,'精算',self.k,self.res);put(self.db,'実購入',self.k,['1-3-4'])
++  d=rows(self.db);self.assertEqual(len(d),9);self.assertEqual(comparisons(d)['v3.3/基準']['net'],-400)
++  self.assertEqual(next(r for r in d if r['model']=='実購入')['net'],-500)
++ def test_refund(self):
++  self.assertEqual(settle(self.x['bets'],dict(self.res,refunds=['1-2-4']))['net'],100)
++  self.assertIsNone(settle(self.x['bets'],None))
++  self.assertEqual(settle(self.x['bets'],dict(pay={},refunds=self.x['bets']))['refund'],1000)
++ def test_card(self):
++  freeze(self.db,self.x);put(self.db,'精算',self.k,self.res)
++  put(self.db,'終了','2026-12-20','2026-12-20T16:30:00+09:00')
++  t=stamp('2026-12-20T17:30:00+09:00');digest(self.db,t-dt.timedelta(seconds=1))
++  self.assertEqual(len(records(self.db,'カード')),1);digest(self.db,t);digest(self.db,t)
++  self.assertEqual(len(records(self.db,'カード')),2)
++  with patch('runner.bridge',return_value=True) as sent:
++   deliver(self.db,t);deliver(self.db,t);self.assertEqual(sent.call_count,2)
++  self.assertEqual(prediction(self.x)['type'],'flex')
++ def test_period(self):
++  self.assertEqual(period(stamp('2027-01-01T09:00:00+09:00'),'四半期'),('2026-10-01','2026-12-31'))
++ def test_sampling(self):
++  d=[dict(id=str(i),day=f'2026-12-{i%10+1:02}',version='v3.3',model='基準',status='暫定',**settle(self.x['bets'],self.res)) for i in range(40)]
++  c=comparisons(d)['v3.3/基準'];self.assertEqual(c['holdout']['count'],8);self.assertEqual(c['dayBootstrap95'],[.6,.6])
++ def test_jra(self):
++  text='<tr><th>3連複</th><td>1 - 2 - 3</td><td>1,200円</td></tr>'
++  p=subprocess.run(['node','-e',"console.log(require('./bridge.cjs').payout(process.argv[1],{results:[1,2,3].map(n=>({finish:n,number:n}))}).pay['1-2-3'])",text],capture_output=True,text=True)
++  self.assertEqual(p.stdout.strip(),'1200')
++if __name__=='__main__':unittest.main()
+--- /dev/null
++++ b/README-report.md
+@@ -0,0 +1,13 @@
++# THIRD EYE v3.3.1 / v3.3.2
++2026-12-20 JST。Macの隔離検証版に追加。既存LINE・Sheetsには上書きしない。
++
++## 実行経路
++runner.py の通常実行はSQLite記録、分析、sheets.json出力、カード作成まで。--plist は30秒間隔の起動設定を生成する。--live は既存LINE管理者のキューに追加する。認証情報はこのプロジェクトに保存しない。受理の判定には既存 events.state が必要。forecast- と期限を既存配信と共通化して重複送信を防ぐ。LINEの本番常駐設定は未導入。
++
++## 入力
++- 既存 races、forecasts、reports は読取専用。旧版は締切後に旧版照合へ隔離。公式出走馬一覧がない旧版のレコードから事前予想を再構成しない。
++- incoming/YYYY-MM-DD-場-R.json は predict.cjs の検証済み入力と同型。Rは整数。asOf、race.startsAt、race.className、全馬、expectedNumbers、expectedIds、results、entrySource、entryObservedAt、entryRetrievedBy が必要。時刻はJSTのISO形式。事前選定したplanがあれば手動候補を暫定保存。締切前70秒以内で最後に取得できた入力を採用。厳密な締切同時取得は保証しない。自動候補は別の検証用モデル。距離・近走の独自配点は追加しない。
++- incoming/actual-同一キー.json は confirmed=true、unit=500、tickets は馬番3個からなる配列のリスト。確認のない実購入は不明。
++- 公式結果の自動照会は発走後10分単位。返還・同着等は保留。個別確認用 incoming/result-同一キー.json に id（年月日8桁＋場2桁＋R2桁）、confirmed=true、url、at、pay（昇順の馬番をハイフン連結したキーに100円払戻額）、refunds（返還対象キーの配列）。終了時刻は incoming/end-YYYY-MM-DD.json の end に公式終了確認時刻を記録。終了確認がない日報は送信しない。
++- history.sqlite は追記専用。旧版照合、正式と暫定、実購入、研究モデルを区別。比較は comparison.json、条件別集計は analysis.json。最大累積損失はピークからの下落額。標本が少ない場合、将来の未使用期間で検証できない場合、単一高配当に大きく依存する場合は変更を保留。配点変更は別承認。
++- google sheets 同期は定期タスクがMacの出力にアクセスできる場合に限る。カードのプレビューは架空例。表示用の分析シートURLは本番の専用シートに設定する。
